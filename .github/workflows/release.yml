@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const expected = 'v' + pkg.version;
+            if (process.env.TAG_NAME !== expected) {
+              console.error('Tag mismatch:', process.env.TAG_NAME, '!==', expected);
+              process.exit(1);
+            }
+          "
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit and differential tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Package static web bundle
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          (cd dist && zip -r "../turbohack-${TAG_NAME}-web.zip" .)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" "turbohack-${TAG_NAME}-web.zip" \
+            --generate-notes \
+            --title "TurboHack $TAG_NAME"

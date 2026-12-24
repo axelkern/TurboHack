@@ -1,0 +1,1609 @@
+/**
+ * Purpose: Built-in original Hack ASM demo ROM showcasing both MMIO I/O plugins:
+ * live 7-segment Real-Time Clock (`24600..24607`) and keypress-triggered 64-bit
+ * OS CSPRNG (`24608..24611`) + 64-bit `xoshiro256**` PRNG (`24612..24615`) hex readouts.
+ * Public API: PLUGIN_DEMO_ASM.
+ * Usage: import { PLUGIN_DEMO_ASM } from './pluginDemo.js';
+ */
+
+/** Full Hack assembly source for the `Plugin Demo (RTC + RNG)` built-in ROM. */
+export const PLUGIN_DEMO_ASM = `// TurboHack Built-In Demo: Plugin Demo (RTC + RNG)
+// Enable plugins: Settings -> I/O Plugins -> Enable I/O plugins
+//   RTC (24600..24607): YYYY, MM, DD, hh, mm, ss, ms, us (live 7-segment display)
+//   RNG (24608..24615): +0..+3 64-bit True CSPRNG, +4..+7 64-bit xoshiro256** PRNG
+// Press any key to sample and display a new 64-bit True Random & PRNG hex pair!
+// RNG registers are NOT read until the first keypress, so RTC-only mode stays fault-free.
+//
+// Display Layout (512x256, 16x21px 7-segment glyphs, 58 dirty-cached slots):
+//   Row 1 (y=20):  YYYY-MM-DD            (slots  0.. 9 -> RAM[100..109])
+//   Row 2 (y=52):  HH:MM:SS              (slots 10..17 -> RAM[110..117])
+//   Row 3 (y=84):  .mmm uuu              (slots 18..25 -> RAM[118..125])
+//   Divider (y=118..119)
+//   Row 4 (y=138): XXXX XXXX XXXX XXXX   (CSPRNG, slots 26..41 -> RAM[126..141])
+//   Row 5 (y=186): XXXX XXXX XXXX XXXX   (PRNG,   slots 42..57 -> RAM[142..157])
+
+// ---- Initialize 7-segment glyph table at RAM[200..284] (5 words/glyph, codes 0..16) ----
+// Band masks (LSB = left pixel): T=16380, L=12, R=12288, B=12300, DASH=4080
+  // 0: T, B, 0, B, T
+  @16380
+  D=A
+  @200
+  M=D
+  @204
+  M=D
+  @12300
+  D=A
+  @201
+  M=D
+  @203
+  M=D
+  @202
+  M=0
+
+  // 1: 0, R, 0, R, 0
+  @205
+  M=0
+  @207
+  M=0
+  @209
+  M=0
+  @12288
+  D=A
+  @206
+  M=D
+  @208
+  M=D
+
+  // 2: T, R, T, L, T
+  @16380
+  D=A
+  @210
+  M=D
+  @212
+  M=D
+  @214
+  M=D
+  @12288
+  D=A
+  @211
+  M=D
+  @12
+  D=A
+  @213
+  M=D
+
+  // 3: T, R, T, R, T
+  @16380
+  D=A
+  @215
+  M=D
+  @217
+  M=D
+  @219
+  M=D
+  @12288
+  D=A
+  @216
+  M=D
+  @218
+  M=D
+
+  // 4: 0, B, T, R, 0
+  @220
+  M=0
+  @224
+  M=0
+  @12300
+  D=A
+  @221
+  M=D
+  @16380
+  D=A
+  @222
+  M=D
+  @12288
+  D=A
+  @223
+  M=D
+
+  // 5: T, L, T, R, T
+  @16380
+  D=A
+  @225
+  M=D
+  @227
+  M=D
+  @229
+  M=D
+  @12
+  D=A
+  @226
+  M=D
+  @12288
+  D=A
+  @228
+  M=D
+
+  // 6: T, L, T, B, T
+  @16380
+  D=A
+  @230
+  M=D
+  @232
+  M=D
+  @234
+  M=D
+  @12
+  D=A
+  @231
+  M=D
+  @12300
+  D=A
+  @233
+  M=D
+
+  // 7: T, R, 0, R, 0
+  @16380
+  D=A
+  @235
+  M=D
+  @12288
+  D=A
+  @236
+  M=D
+  @238
+  M=D
+  @237
+  M=0
+  @239
+  M=0
+
+  // 8: T, B, T, B, T
+  @16380
+  D=A
+  @240
+  M=D
+  @242
+  M=D
+  @244
+  M=D
+  @12300
+  D=A
+  @241
+  M=D
+  @243
+  M=D
+
+  // 9: T, B, T, R, T
+  @16380
+  D=A
+  @245
+  M=D
+  @247
+  M=D
+  @249
+  M=D
+  @12300
+  D=A
+  @246
+  M=D
+  @12288
+  D=A
+  @248
+  M=D
+
+  // 10 (A): T, B, T, B, 0
+  @16380
+  D=A
+  @250
+  M=D
+  @252
+  M=D
+  @254
+  M=0
+  @12300
+  D=A
+  @251
+  M=D
+  @253
+  M=D
+
+  // 11 (b): 0, L, T, B, T
+  @255
+  M=0
+  @12
+  D=A
+  @256
+  M=D
+  @16380
+  D=A
+  @257
+  M=D
+  @259
+  M=D
+  @12300
+  D=A
+  @258
+  M=D
+
+  // 12 (C): T, L, 0, L, T
+  @16380
+  D=A
+  @260
+  M=D
+  @264
+  M=D
+  @262
+  M=0
+  @12
+  D=A
+  @261
+  M=D
+  @263
+  M=D
+
+  // 13 (d): 0, R, T, B, T
+  @265
+  M=0
+  @12288
+  D=A
+  @266
+  M=D
+  @16380
+  D=A
+  @267
+  M=D
+  @269
+  M=D
+  @12300
+  D=A
+  @268
+  M=D
+
+  // 14 (E): T, L, T, L, T
+  @16380
+  D=A
+  @270
+  M=D
+  @272
+  M=D
+  @274
+  M=D
+  @12
+  D=A
+  @271
+  M=D
+  @273
+  M=D
+
+  // 15 (F): T, L, T, L, 0
+  @16380
+  D=A
+  @275
+  M=D
+  @277
+  M=D
+  @279
+  M=0
+  @12
+  D=A
+  @276
+  M=D
+  @278
+  M=D
+
+  // 16 ('-'): 0, 0, 4080, 0, 0
+  @280
+  M=0
+  @281
+  M=0
+  @4080
+  D=A
+  @282
+  M=D
+  @283
+  M=0
+  @284
+  M=0
+
+// ---- Initialize state & 58-slot dirty cache (RAM[300..357] = -1) ----
+  @24
+  M=0 // prevKbd = 0
+  @25
+  M=0 // hasSampledRng = 0
+
+  @300
+  D=A
+  @R0
+  M=D
+  @58
+  D=A
+  @R1
+  M=D
+(INIT_CACHE)
+  @R0
+  A=M
+  M=-1
+  @R0
+  M=M+1
+  @R1
+  MD=M-1
+  @INIT_CACHE
+  D;JGT
+
+// Initialize all 32 RNG hex slots (RAM[126..157]) to '-' (16)
+  @126
+  D=A
+  @R0
+  M=D
+  @32
+  D=A
+  @R1
+  M=D
+(INIT_RNG_DASH)
+  @16
+  D=A
+  @R0
+  A=M
+  M=D
+  @R0
+  M=M+1
+  @R1
+  MD=M-1
+  @INIT_RNG_DASH
+  D;JGT
+
+// Fixed RTC punctuation slots: '-' (16), ':' (17), '.' (18), ' ' (19)
+  @16
+  D=A
+  @104
+  M=D
+  @107
+  M=D
+  @17
+  D=A
+  @112
+  M=D
+  @115
+  M=D
+  @18
+  D=A
+  @118
+  M=D
+  @19
+  D=A
+  @122
+  M=D
+
+// ---- Initialize 58-slot VRAM address table at RAM[400..457] ----
+// Row 1 (YYYY-MM-DD): 10 slots at y=20, cols 6..24 step 2 -> 17030 + 2*i
+  @17030
+  D=A
+  @R0
+  M=D
+  @400
+  D=A
+  @R1
+  M=D
+  @10
+  D=A
+  @R2
+  M=D
+(INIT_R1)
+  @R0
+  D=M
+  @R1
+  A=M
+  M=D
+  @2
+  D=A
+  @R0
+  M=M+D
+  @R1
+  M=M+1
+  @R2
+  MD=M-1
+  @INIT_R1
+  D;JGT
+
+// Row 2 (HH:MM:SS): 8 slots at y=52, cols 8..22 step 2 -> 18056 + 2*i
+  @18056
+  D=A
+  @R0
+  M=D
+  @410
+  D=A
+  @R1
+  M=D
+  @8
+  D=A
+  @R2
+  M=D
+(INIT_R2)
+  @R0
+  D=M
+  @R1
+  A=M
+  M=D
+  @2
+  D=A
+  @R0
+  M=M+D
+  @R1
+  M=M+1
+  @R2
+  MD=M-1
+  @INIT_R2
+  D;JGT
+
+// Row 3 (.mmm uuu): 8 slots at y=84, cols 8..22 step 2 -> 19080 + 2*i
+  @19080
+  D=A
+  @R0
+  M=D
+  @418
+  D=A
+  @R1
+  M=D
+  @8
+  D=A
+  @R2
+  M=D
+(INIT_R3)
+  @R0
+  D=M
+  @R1
+  A=M
+  M=D
+  @2
+  D=A
+  @R0
+  M=M+D
+  @R1
+  M=M+1
+  @R2
+  MD=M-1
+  @INIT_R3
+  D;JGT
+
+// Row 4 (CSPRNG 64-bit hex): 16 slots at y=138 (base 20800), groups at cols 6, 11, 16, 21
+  @20800
+  D=A
+  @R0
+  M=D
+  @426
+  D=A
+  @R1
+  M=D
+  @RET_HR4
+  D=A
+  @R6
+  M=D
+  @INIT_HEX_ROW
+  0;JMP
+(RET_HR4)
+
+// Row 5 (PRNG 64-bit hex): 16 slots at y=186 (base 22336), groups at cols 6, 11, 16, 21
+  @22336
+  D=A
+  @R0
+  M=D
+  @442
+  D=A
+  @R1
+  M=D
+  @RET_HR5
+  D=A
+  @R6
+  M=D
+  @INIT_HEX_ROW
+  0;JMP
+(RET_HR5)
+
+// ---- Draw outer border frame (cols 2..29, rows 8..247) & horizontal divider (rows 118..119) ----
+  @16642
+  D=A
+  @R0
+  M=D
+  @28
+  D=A
+  @R1
+  M=D
+(FRAME_TOP)
+  @R0
+  A=M
+  M=-1
+  @32
+  D=A
+  @R0
+  A=M+D
+  M=-1
+  @R0
+  M=M+1
+  @R1
+  MD=M-1
+  @FRAME_TOP
+  D;JGT
+
+  @24258
+  D=A
+  @R0
+  M=D
+  @28
+  D=A
+  @R1
+  M=D
+(FRAME_BOT)
+  @R0
+  A=M
+  M=-1
+  @32
+  D=A
+  @R0
+  A=M+D
+  M=-1
+  @R0
+  M=M+1
+  @R1
+  MD=M-1
+  @FRAME_BOT
+  D;JGT
+
+  @20163
+  D=A
+  @R0
+  M=D
+  @26
+  D=A
+  @R1
+  M=D
+(FRAME_DIV)
+  @R0
+  A=M
+  M=-1
+  @32
+  D=A
+  @R0
+  A=M+D
+  M=-1
+  @R0
+  M=M+1
+  @R1
+  MD=M-1
+  @FRAME_DIV
+  D;JGT
+
+  @16642
+  D=A
+  @R0
+  M=D
+  @16669
+  D=A
+  @R1
+  M=D
+  @240
+  D=A
+  @R2
+  M=D
+(FRAME_SIDES)
+  @3
+  D=A
+  @R0
+  A=M
+  M=M|D
+  @16384
+  D=A
+  @16384
+  D=D+A
+  @R1
+  A=M
+  M=M|D
+  @32
+  D=A
+  @R0
+  M=M+D
+  @R1
+  M=M+D
+  @R2
+  MD=M-1
+  @FRAME_SIDES
+  D;JGT
+
+// ================= MAIN POLL LOOP =================
+(MAIN_LOOP)
+  // ---- 1. Atomic smart-latched RTC read (24600..24607 -> RAM[16..23]) ----
+  @24600
+  D=M
+  @16
+  M=D
+  @24601
+  D=M
+  @17
+  M=D
+  @24602
+  D=M
+  @18
+  M=D
+  @24603
+  D=M
+  @19
+  M=D
+  @24604
+  D=M
+  @20
+  M=D
+  @24605
+  D=M
+  @21
+  M=D
+  @24606
+  D=M
+  @22
+  M=D
+  @24607
+  D=M
+  @23
+  M=D
+
+  @16
+  D=M
+  @OFFLINE_RTC
+  D;JLE
+
+  // Decode YYYY (RAM[16]) -> RAM[100..103]
+  @16
+  D=M
+  @R3
+  M=D
+  @R4
+  M=0
+(Y_THOU)
+  @1000
+  D=A
+  @R3
+  D=M-D
+  @Y_THOU_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @Y_THOU
+  0;JMP
+(Y_THOU_DONE)
+  @R4
+  D=M
+  @100
+  M=D
+  @R4
+  M=0
+(Y_HUND)
+  @100
+  D=A
+  @R3
+  D=M-D
+  @Y_HUND_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @Y_HUND
+  0;JMP
+(Y_HUND_DONE)
+  @R4
+  D=M
+  @101
+  M=D
+  @R4
+  M=0
+(Y_TENS)
+  @10
+  D=A
+  @R3
+  D=M-D
+  @Y_TENS_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @Y_TENS
+  0;JMP
+(Y_TENS_DONE)
+  @R4
+  D=M
+  @102
+  M=D
+  @R3
+  D=M
+  @103
+  M=D
+
+  // Decode MM, DD, hh, mm, ss -> RAM[105..117]
+  @17
+  D=M
+  @R3
+  M=D
+  @105
+  D=A
+  @R5
+  M=D
+  @RET_MM
+  D=A
+  @R6
+  M=D
+  @DECODE2
+  0;JMP
+(RET_MM)
+  @18
+  D=M
+  @R3
+  M=D
+  @108
+  D=A
+  @R5
+  M=D
+  @RET_DD
+  D=A
+  @R6
+  M=D
+  @DECODE2
+  0;JMP
+(RET_DD)
+  @19
+  D=M
+  @R3
+  M=D
+  @110
+  D=A
+  @R5
+  M=D
+  @RET_HH
+  D=A
+  @R6
+  M=D
+  @DECODE2
+  0;JMP
+(RET_HH)
+  @20
+  D=M
+  @R3
+  M=D
+  @113
+  D=A
+  @R5
+  M=D
+  @RET_MIN
+  D=A
+  @R6
+  M=D
+  @DECODE2
+  0;JMP
+(RET_MIN)
+  @21
+  D=M
+  @R3
+  M=D
+  @116
+  D=A
+  @R5
+  M=D
+  @RET_SS
+  D=A
+  @R6
+  M=D
+  @DECODE2
+  0;JMP
+(RET_SS)
+
+  // Decode ms (22->119..121) and us (23->123..125)
+  @22
+  D=M
+  @R3
+  M=D
+  @119
+  D=A
+  @R5
+  M=D
+  @RET_MS
+  D=A
+  @R6
+  M=D
+  @DECODE3
+  0;JMP
+(RET_MS)
+  @23
+  D=M
+  @R3
+  M=D
+  @123
+  D=A
+  @R5
+  M=D
+  @RET_US
+  D=A
+  @R6
+  M=D
+  @DECODE3
+  0;JMP
+(RET_US)
+  @CHECK_KBD
+  0;JMP
+
+(OFFLINE_RTC)
+  @16
+  D=A
+  @100
+  M=D
+  @101
+  M=D
+  @102
+  M=D
+  @103
+  M=D
+  @105
+  M=D
+  @106
+  M=D
+  @108
+  M=D
+  @109
+  M=D
+  @110
+  M=D
+  @111
+  M=D
+  @113
+  M=D
+  @114
+  M=D
+  @116
+  M=D
+  @117
+  M=D
+  @119
+  M=D
+  @120
+  M=D
+  @121
+  M=D
+  @123
+  M=D
+  @124
+  M=D
+  @125
+  M=D
+
+// ---- 2. Keypress-edge check (KBD @24576): sample RNG only on new keypress ----
+(CHECK_KBD)
+  @24576
+  D=M
+  @KBD_UP
+  D;JEQ
+
+  // Key is down: trigger RNG sample only if prevKbd == 0
+  @24
+  M=D // remember current key (non-zero check below)
+  @R10
+  M=D
+  @25
+  D=M
+  @RENDER_ALL
+  D;JNE // already sampled for this hold
+
+  @25
+  M=1
+
+  // Read 64-bit OS CSPRNG (24608..24611 -> RAM[26..29], MSW..LSW displayed left->right)
+  @24608
+  D=M
+  @26
+  M=D
+  @24609
+  D=M
+  @27
+  M=D
+  @24610
+  D=M
+  @28
+  M=D
+  @24611
+  D=M
+  @29
+  M=D
+
+  // Read 64-bit xoshiro256** PRNG (24612..24615 -> RAM[30..33])
+  @24612
+  D=M
+  @30
+  M=D
+  @24613
+  D=M
+  @31
+  M=D
+  @24614
+  D=M
+  @32
+  M=D
+  @24615
+  D=M
+  @33
+  M=D
+
+  // Decode CSPRNG MSW->LSW (RAM[29..26]) into slots RAM[126..141]
+  @29
+  D=M
+  @R3
+  M=D
+  @126
+  D=A
+  @R5
+  M=D
+  @RET_C3
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_C3)
+  @28
+  D=M
+  @R3
+  M=D
+  @130
+  D=A
+  @R5
+  M=D
+  @RET_C2
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_C2)
+  @27
+  D=M
+  @R3
+  M=D
+  @134
+  D=A
+  @R5
+  M=D
+  @RET_C1
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_C1)
+  @26
+  D=M
+  @R3
+  M=D
+  @138
+  D=A
+  @R5
+  M=D
+  @RET_C0
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_C0)
+
+  // Decode PRNG MSW->LSW (RAM[33..30]) into slots RAM[142..157]
+  @33
+  D=M
+  @R3
+  M=D
+  @142
+  D=A
+  @R5
+  M=D
+  @RET_P3
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_P3)
+  @32
+  D=M
+  @R3
+  M=D
+  @146
+  D=A
+  @R5
+  M=D
+  @RET_P2
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_P2)
+  @31
+  D=M
+  @R3
+  M=D
+  @150
+  D=A
+  @R5
+  M=D
+  @RET_P1
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_P1)
+  @30
+  D=M
+  @R3
+  M=D
+  @154
+  D=A
+  @R5
+  M=D
+  @RET_P0
+  D=A
+  @R6
+  M=D
+  @DECODE_HEX4
+  0;JMP
+(RET_P0)
+  @RENDER_ALL
+  0;JMP
+
+(KBD_UP)
+  @24
+  M=0
+  @25
+  M=0
+
+// ---- 3. Render only changed slots (RAM[100..157] vs cache RAM[300..357]) ----
+(RENDER_ALL)
+  @R7
+  M=0
+(RENDER_LOOP)
+  @R7
+  D=M
+  @58
+  D=D-A
+  @MAIN_LOOP
+  D;JGE
+
+  @100
+  D=A
+  @R7
+  A=D+M
+  D=M
+  @R3
+  M=D
+
+  @300
+  D=A
+  @R7
+  A=D+M
+  D=M
+  @R3
+  D=D-M
+  @NEXT_SLOT
+  D;JEQ
+
+  // Update cache slot
+  @R3
+  D=M
+  @R8
+  M=D
+  @300
+  D=A
+  @R7
+  A=D+M
+  D=A
+  @R9
+  M=D
+  @R8
+  D=M
+  @R9
+  A=M
+  M=D
+
+  // VRAM base -> R0
+  @400
+  D=A
+  @R7
+  A=D+M
+  D=M
+  @R0
+  M=D
+
+  // Dispatch special punctuation codes (17=':', 18='.', 19=' ')
+  @R3
+  D=M
+  @17
+  D=D-A
+  @DRAW_COLON
+  D;JEQ
+  @R3
+  D=M
+  @18
+  D=D-A
+  @DRAW_DOT
+  D;JEQ
+  @R3
+  D=M
+  @19
+  D=D-A
+  @DRAW_BLANK
+  D;JEQ
+
+  // 7-segment glyph (0..16): table index = 200 + 5 * R3
+  @R3
+  D=M
+  D=D+M
+  D=D+M
+  @R3
+  D=D+M
+  D=D+M
+  @200
+  D=D+A
+  @R1
+  M=D
+
+  // Bands: 3 + 6 + 3 + 6 + 3 = 21 rows
+  @R1
+  A=M
+  D=M
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_B0
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_B0)
+  @R1
+  M=M+1
+  A=M
+  D=M
+  @R2
+  M=D
+  @6
+  D=A
+  @R4
+  M=D
+  @RET_B1
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_B1)
+  @R1
+  M=M+1
+  A=M
+  D=M
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_B2
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_B2)
+  @R1
+  M=M+1
+  A=M
+  D=M
+  @R2
+  M=D
+  @6
+  D=A
+  @R4
+  M=D
+  @RET_B3
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_B3)
+  @R1
+  M=M+1
+  A=M
+  D=M
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_B4
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_B4)
+  @NEXT_SLOT
+  0;JMP
+
+(DRAW_COLON)
+  @R2
+  M=0
+  @5
+  D=A
+  @R4
+  M=D
+  @RET_C0S
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_C0S)
+  @384
+  D=A
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_C1S
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_C1S)
+  @R2
+  M=0
+  @5
+  D=A
+  @R4
+  M=D
+  @RET_C2S
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_C2S)
+  @384
+  D=A
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_C3S
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_C3S)
+  @R2
+  M=0
+  @5
+  D=A
+  @R4
+  M=D
+  @RET_C4S
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_C4S)
+  @NEXT_SLOT
+  0;JMP
+
+(DRAW_DOT)
+  @R2
+  M=0
+  @18
+  D=A
+  @R4
+  M=D
+  @RET_D0
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_D0)
+  @384
+  D=A
+  @R2
+  M=D
+  @3
+  D=A
+  @R4
+  M=D
+  @RET_D1
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_D1)
+  @NEXT_SLOT
+  0;JMP
+
+(DRAW_BLANK)
+  @R2
+  M=0
+  @21
+  D=A
+  @R4
+  M=D
+  @RET_BL
+  D=A
+  @R6
+  M=D
+  @FILL_BAND
+  0;JMP
+(RET_BL)
+  @NEXT_SLOT
+  0;JMP
+
+(NEXT_SLOT)
+  @R7
+  M=M+1
+  @RENDER_LOOP
+  0;JMP
+
+// ---- Helper: INIT_HEX_ROW (R0=rowBaseAddr, R1=tablePtr, R6=retAddr) ----
+// Maps 16 slots at cols 6..9, 11..14, 16..19, 21..24
+(INIT_HEX_ROW)
+  @6
+  D=A
+  @R0
+  M=M+D
+  @4
+  D=A
+  @R2
+  M=D
+(IHR_GRP)
+  @4
+  D=A
+  @R3
+  M=D
+(IHR_COL)
+  @R0
+  D=M
+  @R1
+  A=M
+  M=D
+  @R0
+  M=M+1
+  @R1
+  M=M+1
+  @R3
+  MD=M-1
+  @IHR_COL
+  D;JGT
+  @R0
+  M=M+1 // 1-word gap between 16-bit hex groups
+  @R2
+  MD=M-1
+  @IHR_GRP
+  D;JGT
+  @R6
+  A=M
+  0;JMP
+
+// ---- Helper: FILL_BAND (R0=addr, R2=word, R4=rows, R6=retAddr) ----
+(FILL_BAND)
+  @R2
+  D=M
+  @R0
+  A=M
+  M=D
+  @32
+  D=A
+  @R0
+  M=M+D
+  @R4
+  MD=M-1
+  @FILL_BAND
+  D;JGT
+  @R6
+  A=M
+  0;JMP
+
+// ---- Helper: DECODE2 (R3=0..99, R5=dstAddr, R6=retAddr) ----
+(DECODE2)
+  @R4
+  M=0
+(D2_TENS)
+  @10
+  D=A
+  @R3
+  D=M-D
+  @D2_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @D2_TENS
+  0;JMP
+(D2_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R3
+  D=M
+  @R5
+  A=M+1
+  M=D
+  @R6
+  A=M
+  0;JMP
+
+// ---- Helper: DECODE3 (R3=0..999, R5=dstAddr, R6=retAddr) ----
+(DECODE3)
+  @R4
+  M=0
+(D3_HUND)
+  @100
+  D=A
+  @R3
+  D=M-D
+  @D3_HUND_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @D3_HUND
+  0;JMP
+(D3_HUND_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R5
+  M=M+1
+  @R4
+  M=0
+(D3_TENS)
+  @10
+  D=A
+  @R3
+  D=M-D
+  @D3_TENS_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @D3_TENS
+  0;JMP
+(D3_TENS_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R3
+  D=M
+  @R5
+  A=M+1
+  M=D
+  @R6
+  A=M
+  0;JMP
+
+// ---- Helper: DECODE_HEX4 (R3=signed16, R5=dstSlotAddr, R6=retAddr) ----
+// Decodes unsigned 16-bit value into 4 MSB-first hex nibbles (0..15).
+(DECODE_HEX4)
+  @R4
+  M=0
+  @R3
+  D=M
+  @DH_POS
+  D;JGE
+  @8
+  D=A
+  @R4
+  M=D
+  @32767
+  D=A
+  @R3
+  M=D&M
+(DH_POS)
+(DH_N3)
+  @4096
+  D=A
+  @R3
+  D=M-D
+  @DH_N3_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @DH_N3
+  0;JMP
+(DH_N3_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R5
+  M=M+1
+  @R4
+  M=0
+(DH_N2)
+  @256
+  D=A
+  @R3
+  D=M-D
+  @DH_N2_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @DH_N2
+  0;JMP
+(DH_N2_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R5
+  M=M+1
+  @R4
+  M=0
+(DH_N1)
+  @16
+  D=A
+  @R3
+  D=M-D
+  @DH_N1_DONE
+  D;JLT
+  @R3
+  M=D
+  @R4
+  M=M+1
+  @DH_N1
+  0;JMP
+(DH_N1_DONE)
+  @R4
+  D=M
+  @R5
+  A=M
+  M=D
+  @R3
+  D=M
+  @R5
+  A=M+1
+  M=D
+  @R6
+  A=M
+  0;JMP
+`;

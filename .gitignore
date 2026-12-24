@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+.DS_Store
+
+# Local third-party ROM fixtures & legacy Java prototype (kept local-only)
+roms/
+doc/java/
+
+# Local draft notes & pre-public history backup (kept local-only)
+doc/Emulator/
+doc/*.pdf
+doc/*.docx
+.local-backups/

@@ -1,0 +1,1061 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TurboHack — High-Performance Hack Emulator</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand-group">
+          <h1 class="app-title">TurboHack</h1>
+        </div>
+
+        <div class="toolbar" role="toolbar" aria-label="Emulator Controls">
+          <label class="control-inline" for="demo-select">
+            <span class="control-label">Demo</span>
+            <select id="demo-select" class="select-input"></select>
+          </label>
+          <button
+            id="btn-load-file"
+            type="button"
+            class="btn"
+            title="Load a .asm or .hack ROM file (or drag &amp; drop onto the screen)"
+          >
+            Load ROM
+          </button>
+          <input id="file-input" type="file" accept=".asm,.hack" hidden />
+
+          <span class="toolbar-sep" aria-hidden="true"></span>
+
+          <button id="btn-run-pause" type="button" class="btn btn-primary">Run</button>
+          <button id="btn-step" type="button" class="btn">Step</button>
+          <div id="reset-split" class="split-btn" role="group" aria-label="Reset controls">
+            <button
+              id="btn-reset-action"
+              type="button"
+              class="btn split-btn-main"
+              title="Full reset — reset registers/cycles, clear free RAM, restore preloaded file RAM"
+            >
+              Reset (Clear)
+            </button>
+            <button
+              id="btn-reset-menu"
+              type="button"
+              class="btn split-btn-toggle"
+              aria-label="Choose reset RAM mode"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="reset-mode-menu"
+              commandfor="reset-mode-menu"
+              command="toggle-popover"
+            >
+              <span class="split-btn-chevron" aria-hidden="true">▾</span>
+            </button>
+            <div id="reset-mode-menu" popover="auto" class="dropdown-menu-popover">
+              <div
+                id="reset-mode-list"
+                focusgroup="menu nomemory"
+                aria-labelledby="btn-reset-menu"
+                class="dropdown-menu-list"
+              >
+                <div role="group" aria-label="Reset RAM mode">
+                  <button
+                    type="button"
+                    class="dropdown-menu-item"
+                    role="menuitemradio"
+                    aria-checked="true"
+                    data-reset-mode="1"
+                  >
+                    <span class="dropdown-menu-item-label">Full Reset (Clear)</span>
+                    <span class="dropdown-menu-item-desc"
+                      >Zero free RAM and screen; keep preloaded file RAM</span
+                    >
+                  </button>
+                  <button
+                    type="button"
+                    class="dropdown-menu-item"
+                    role="menuitemradio"
+                    aria-checked="false"
+                    data-reset-mode="0"
+                  >
+                    <span class="dropdown-menu-item-label">Reset (Keep)</span>
+                    <span class="dropdown-menu-item-desc"
+                      >Preserve free RAM; restore preloaded file RAM</span
+                    >
+                  </button>
+                  <button
+                    type="button"
+                    class="dropdown-menu-item"
+                    role="menuitemradio"
+                    aria-checked="false"
+                    data-reset-mode="2"
+                  >
+                    <span class="dropdown-menu-item-label">Reset (Random)</span>
+                    <span class="dropdown-menu-item-desc"
+                      >Randomize free RAM to catch uninitialized-memory bugs</span
+                    >
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <span class="toolbar-sep" aria-hidden="true"></span>
+
+          <div class="speed-group" role="group" aria-label="Emulation Speed">
+            <button id="btn-speed-max" type="button" class="btn" aria-pressed="true">Max</button>
+            <input
+              id="speed-slider"
+              type="range"
+              class="speed-slider"
+              min="0"
+              max="42"
+              step="1"
+              value="10"
+              aria-label="Emulation speed slider in MHz"
+            />
+            <div class="speed-stepper">
+              <button
+                id="btn-speed-down"
+                type="button"
+                class="btn btn-stepper"
+                aria-label="Decrease target speed"
+                title="Step speed down"
+              >
+                −
+              </button>
+              <input
+                id="speed-mhz"
+                type="text"
+                inputmode="decimal"
+                autocomplete="off"
+                spellcheck="false"
+                class="number-input"
+                value="2"
+                aria-label="Target speed in MHz"
+              />
+              <button
+                id="btn-speed-up"
+                type="button"
+                class="btn btn-stepper"
+                aria-label="Increase target speed"
+                title="Step speed up"
+              >
+                +
+              </button>
+              <span class="control-label">MHz</span>
+            </div>
+          </div>
+
+          <label class="control-inline" for="zoom-select">
+            <span class="control-label">Zoom</span>
+            <select id="zoom-select" class="select-input">
+              <option value="auto" selected>Auto Integer</option>
+              <option value="1">1x (512×256)</option>
+              <option value="2">2x (1024×512)</option>
+              <option value="3">3x (1536×768)</option>
+              <option value="fit">Fit Viewport (2:1)</option>
+              <option value="stretch">Stretch (Fill)</option>
+            </select>
+          </label>
+          <button
+            id="btn-fullscreen"
+            type="button"
+            class="btn"
+            aria-pressed="false"
+            title="Enter fullscreen screen-only mode (Alt+Enter)"
+          >
+            Fullscreen
+          </button>
+
+          <span class="toolbar-sep" aria-hidden="true"></span>
+
+          <button id="btn-paste-modal" type="button" class="btn">Paste</button>
+          <button id="btn-toggle-cpu-hud" type="button" class="btn" aria-pressed="false">
+            CPU HUD
+          </button>
+          <button id="btn-toggle-status-hud" type="button" class="btn" aria-pressed="false">
+            Details
+          </button>
+          <button id="btn-toggle-stats-drawer" type="button" class="btn" aria-pressed="false">
+            Stats
+          </button>
+          <button id="btn-toggle-jit-drawer" type="button" class="btn" aria-pressed="false">
+            JIT Code
+          </button>
+          <button id="btn-settings-modal" type="button" class="btn">Settings</button>
+        </div>
+      </header>
+
+      <div id="workspace-outer" class="workspace-outer">
+        <div class="workspace-split">
+          <main class="stage-area" id="drop-zone">
+            <div class="screen-frame" id="screen-frame">
+              <canvas
+                id="hack-screen"
+                width="512"
+                height="256"
+                aria-label="Hack Computer 512 by 256 Monochrome Display"
+              ></canvas>
+              <input
+                id="kbd-capture"
+                type="text"
+                class="kbd-capture"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                aria-label="Capture keyboard input for Hack computer"
+              />
+              <div id="fs-exit-bar" class="fs-exit-bar" hidden>
+                <span id="fs-exit-hint" class="fs-exit-hint">Esc or Alt+Enter to exit</span>
+                <button id="btn-exit-fullscreen" type="button" class="btn btn-mini" tabindex="-1">
+                  Exit Fullscreen
+                </button>
+              </div>
+            </div>
+            <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+              <span class="drop-overlay-pill">Drop .asm or .hack ROM to load</span>
+            </div>
+
+            <aside id="cpu-hud" class="hud-overlay hud-left" aria-label="CPU State Overlay" hidden>
+              <div class="hud-header" data-drag-handle="cpu-hud">
+                <span>Hack CPU State</span>
+                <span class="hud-actions">
+                  <button
+                    id="btn-radix-cycle"
+                    type="button"
+                    class="hud-mini-btn"
+                    title="Cycle Dec/Hex/Bin"
+                  >
+                    DEC
+                  </button>
+                  <button
+                    id="btn-close-cpu-hud"
+                    type="button"
+                    class="hud-mini-btn"
+                    aria-label="Close CPU HUD"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+              <dl class="hud-grid">
+                <dt>PC</dt>
+                <dd id="hud-pc">0</dd>
+                <dt>Opc</dt>
+                <dd id="hud-opc">0</dd>
+                <dt>Asm</dt>
+                <dd id="hud-asm">@0</dd>
+                <dt>A</dt>
+                <dd id="hud-a">0</dd>
+                <dt>D</dt>
+                <dd id="hud-d">0</dd>
+                <dt>M</dt>
+                <dd id="hud-m">0</dd>
+              </dl>
+            </aside>
+
+            <aside
+              id="status-hud"
+              class="hud-overlay hud-right"
+              aria-label="Detailed Emulation Status"
+              hidden
+            >
+              <div class="hud-header" data-drag-handle="status-hud">
+                <span>Detailed Status</span>
+                <button
+                  id="btn-close-status-hud"
+                  type="button"
+                  class="hud-mini-btn"
+                  aria-label="Close Status HUD"
+                >
+                  ×
+                </button>
+              </div>
+              <dl class="hud-grid">
+                <dt>ROM</dt>
+                <dd id="hud-rom-name">—</dd>
+                <dt>ROM Size</dt>
+                <dd id="hud-rom-size">0</dd>
+                <dt>Compiled</dt>
+                <dd id="hud-compiled">0%</dd>
+                <dt>JIT Quantum</dt>
+                <dd id="hud-poll-cycles">—</dd>
+                <dt>Screen Updates</dt>
+                <dd id="hud-screen-updates">0/s</dd>
+                <dt>Full Screens/s</dt>
+                <dd id="hud-full-screens">Off</dd>
+                <dt>OS DPR</dt>
+                <dd id="hud-dpr">1.00</dd>
+                <dt>Canvas Res</dt>
+                <dd id="hud-res">512×256</dd>
+                <dt>Warnings</dt>
+                <dd id="hud-warnings">0</dd>
+                <dt>Build</dt>
+                <dd id="hud-version">—</dd>
+              </dl>
+              <div id="hud-warning-log-section" class="hud-warn-log-section" hidden>
+                <div id="hud-warning-log-title" class="hud-warn-log-title">Warning Log</div>
+                <ul id="hud-warning-log" class="hud-warn-log"></ul>
+              </div>
+            </aside>
+          </main>
+
+          <div
+            id="jit-splitter"
+            class="drawer-splitter"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize JIT Code Inspector"
+            tabindex="0"
+            hidden
+          ></div>
+
+          <aside id="jit-drawer" class="jit-drawer" aria-label="JIT Code Inspector" hidden>
+            <div class="jit-drawer-header">
+              <div class="jit-title-group">
+                <h2 class="jit-drawer-title">JIT Code Inspector</h2>
+                <span id="jit-summary" class="badge">0 regions</span>
+              </div>
+              <div class="jit-header-actions">
+                <button
+                  id="btn-jit-current-pc"
+                  type="button"
+                  class="btn btn-mini"
+                  title="Jump to region covering current CPU PC"
+                >
+                  Jump to PC
+                </button>
+                <button id="btn-jit-refresh" type="button" class="btn btn-mini">Refresh</button>
+                <button id="btn-jit-copy" type="button" class="btn btn-mini">Copy</button>
+                <button id="btn-jit-export" type="button" class="btn btn-mini">Export .js</button>
+                <button id="btn-jit-export-all" type="button" class="btn btn-mini">
+                  Export All
+                </button>
+                <button
+                  id="btn-jit-close"
+                  type="button"
+                  class="btn btn-mini"
+                  aria-label="Close JIT Code Inspector"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+
+            <div class="jit-nav-controls">
+              <input
+                id="jit-search"
+                type="search"
+                class="jit-search-input"
+                placeholder="Filter PC (dec/0x) or label…"
+                aria-label="Filter regions by PC or label"
+              />
+              <button
+                id="btn-jit-inspect-pc"
+                type="button"
+                class="btn btn-mini"
+                title="Inspect exact PC typed in the filter box on demand"
+              >
+                Inspect PC
+              </button>
+              <select id="jit-sort" class="select-input jit-select-mini" aria-label="Sort regions">
+                <option value="hot" selected>Hot first</option>
+                <option value="pc">PC asc</option>
+                <option value="size">Size desc</option>
+              </select>
+              <select
+                id="jit-filter"
+                class="select-input jit-select-mini"
+                aria-label="Filter regions"
+              >
+                <option value="all" selected>All</option>
+                <option value="loops">Loops</option>
+                <option value="dynamic">Dynamic</option>
+              </select>
+            </div>
+
+            <div
+              id="jit-region-list"
+              class="jit-region-list"
+              role="listbox"
+              aria-label="Compiled Regions"
+            ></div>
+
+            <div class="jit-view-controls">
+              <div class="jit-tabs" role="tablist" aria-label="Compiler Stage View">
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="split"
+                  aria-selected="true"
+                >
+                  ASM + JS
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="js"
+                  aria-selected="false"
+                >
+                  Generated JS
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="raw-ir"
+                  aria-selected="false"
+                >
+                  Raw IR
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="opt-ir"
+                  aria-selected="false"
+                >
+                  Opt IR
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="structured"
+                  aria-selected="false"
+                >
+                  Structured
+                </button>
+              </div>
+              <label class="checkbox-row jit-comments-toggle">
+                <input id="jit-opt-comments" type="checkbox" checked />
+                <span>Inline PC comments</span>
+              </label>
+            </div>
+
+            <div id="jit-meta-bar" class="jit-meta-bar">
+              <span id="jit-stats-text" class="jit-stats-text">Select a region to inspect.</span>
+              <div id="jit-exit-links" class="jit-exit-links"></div>
+            </div>
+
+            <div id="jit-code-area" class="jit-code-area">
+              <div id="jit-pane-asm" class="jit-code-pane">
+                <div class="jit-pane-header">Hack ASM</div>
+                <pre class="jit-pre"><code id="jit-code-asm" class="jit-code"></code></pre>
+              </div>
+              <div id="jit-pane-main" class="jit-code-pane">
+                <div id="jit-pane-main-title" class="jit-pane-header">Generated JS</div>
+                <pre class="jit-pre"><code id="jit-code-main" class="jit-code"></code></pre>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <div
+          id="stats-splitter"
+          class="stats-splitter"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize Statistics Drawer"
+          tabindex="0"
+          hidden
+        ></div>
+
+        <aside id="stats-drawer" class="stats-drawer" aria-label="Statistics Drawer" hidden>
+          <div class="stats-drawer-header">
+            <div class="jit-title-group">
+              <h2 class="jit-drawer-title">Statistics</h2>
+              <span id="stats-chart-badge" class="badge">Ready</span>
+            </div>
+            <div class="jit-header-actions">
+              <div class="stats-host-group" role="group" aria-label="Host clock measurement">
+                <span class="stats-host-group-label">Host clock:</span>
+                <label
+                  class="checkbox-row stats-auto-host-toggle"
+                  title="Periodically sample host CPU clock in Max mode (0% overhead when unchecked or drawer closed)"
+                >
+                  <input id="stats-auto-host" type="checkbox" checked />
+                  <span>Auto</span>
+                </label>
+                <button
+                  id="btn-stats-calibrate"
+                  type="button"
+                  class="btn btn-mini"
+                  disabled
+                  title="Available while running in Max mode"
+                >
+                  Calibrate
+                </button>
+              </div>
+              <button
+                id="btn-stats-copy"
+                type="button"
+                class="btn btn-mini"
+                title="Copy visible statistics table as CSV"
+              >
+                Copy
+              </button>
+              <button
+                id="btn-stats-pause-chart"
+                type="button"
+                class="btn btn-mini"
+                aria-pressed="false"
+              >
+                Pause Chart
+              </button>
+              <button
+                id="btn-stats-clear-chart"
+                type="button"
+                class="btn btn-mini"
+                title="Clear 60-second chart history"
+              >
+                Clear
+              </button>
+              <button
+                id="btn-stats-dock"
+                type="button"
+                class="btn btn-mini"
+                title="Toggle drawer dock between Bottom and Right"
+              >
+                Dock Bottom
+              </button>
+              <button
+                id="btn-stats-close"
+                type="button"
+                class="btn btn-mini"
+                aria-label="Close Statistics Drawer"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          <div class="stats-drawer-body">
+            <div
+              tabindex="0"
+              role="region"
+              aria-label="Emulation Statistics Table"
+              class="stats-table-wrap"
+            >
+              <table id="stats-table" class="stats-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Metric</th>
+                    <th scope="col" data-col="last1s">Last 1s</th>
+                    <th
+                      scope="col"
+                      data-col="trim5s"
+                      title="5-second trimmed mean (drops highest &amp; lowest 1 s bucket)"
+                    >
+                      5s Trim
+                    </th>
+                    <th
+                      scope="col"
+                      data-col="sinceChange"
+                      title="Since last speed, mode, pause/resume, or keyboard-idle transition"
+                    >
+                      Since Change
+                    </th>
+                    <th scope="col" data-col="sinceReset">Since Reset</th>
+                    <th scope="col" data-col="rom">ROM</th>
+                    <th scope="col" data-col="manual">
+                      <span class="stats-th-manual">
+                        <span>Manual</span>
+                        <button
+                          id="btn-stats-reset-manual"
+                          type="button"
+                          class="hud-mini-btn"
+                          title="Reset Manual statistics column"
+                          aria-label="Reset Manual statistics column"
+                        >
+                          ↺
+                        </button>
+                      </span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="stats-group-row">
+                    <th scope="row" colspan="7">Performance</th>
+                  </tr>
+                  <tr>
+                    <th scope="row" title="Effective emulation frequency (Cycles ÷ Running time)">
+                      Frequency
+                    </th>
+                    <td data-row="effectiveHz" data-col="last1s">—</td>
+                    <td data-row="effectiveHz" data-col="trim5s">—</td>
+                    <td data-row="effectiveHz" data-col="sinceChange">—</td>
+                    <td data-row="effectiveHz" data-col="sinceReset">—</td>
+                    <td data-row="effectiveHz" data-col="rom">—</td>
+                    <td data-row="effectiveHz" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Peak Freq</th>
+                    <td data-row="peakHz" data-col="last1s">—</td>
+                    <td data-row="peakHz" data-col="trim5s">—</td>
+                    <td data-row="peakHz" data-col="sinceChange">—</td>
+                    <td data-row="peakHz" data-col="sinceReset">—</td>
+                    <td data-row="peakHz" data-col="rom">—</td>
+                    <td data-row="peakHz" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Host Clock</th>
+                    <td data-row="hostClock" data-col="last1s">—</td>
+                    <td data-row="hostClock" data-col="trim5s">—</td>
+                    <td data-row="hostClock" data-col="sinceChange">—</td>
+                    <td data-row="hostClock" data-col="sinceReset">—</td>
+                    <td data-row="hostClock" data-col="rom">—</td>
+                    <td data-row="hostClock" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Host / Guest</th>
+                    <td data-row="hostPerGuest" data-col="last1s">—</td>
+                    <td data-row="hostPerGuest" data-col="trim5s">—</td>
+                    <td data-row="hostPerGuest" data-col="sinceChange">—</td>
+                    <td data-row="hostPerGuest" data-col="sinceReset">—</td>
+                    <td data-row="hostPerGuest" data-col="rom">—</td>
+                    <td data-row="hostPerGuest" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Cycles</th>
+                    <td data-row="cycles" data-col="last1s">—</td>
+                    <td data-row="cycles" data-col="trim5s">—</td>
+                    <td data-row="cycles" data-col="sinceChange">—</td>
+                    <td data-row="cycles" data-col="sinceReset">—</td>
+                    <td data-row="cycles" data-col="rom">—</td>
+                    <td data-row="cycles" data-col="manual">—</td>
+                  </tr>
+                  <tr class="stats-group-row">
+                    <th scope="row" colspan="7">Time Breakdown</th>
+                  </tr>
+                  <tr>
+                    <th scope="row">Active Exec</th>
+                    <td data-row="activeExec" data-col="last1s">—</td>
+                    <td data-row="activeExec" data-col="trim5s">—</td>
+                    <td data-row="activeExec" data-col="sinceChange">—</td>
+                    <td data-row="activeExec" data-col="sinceReset">—</td>
+                    <td data-row="activeExec" data-col="rom">—</td>
+                    <td data-row="activeExec" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Throttled Sleep</th>
+                    <td data-row="throttledSleep" data-col="last1s">—</td>
+                    <td data-row="throttledSleep" data-col="trim5s">—</td>
+                    <td data-row="throttledSleep" data-col="sinceChange">—</td>
+                    <td data-row="throttledSleep" data-col="sinceReset">—</td>
+                    <td data-row="throttledSleep" data-col="rom">—</td>
+                    <td data-row="throttledSleep" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">KBD Idle</th>
+                    <td data-row="kbdIdle" data-col="last1s">—</td>
+                    <td data-row="kbdIdle" data-col="trim5s">—</td>
+                    <td data-row="kbdIdle" data-col="sinceChange">—</td>
+                    <td data-row="kbdIdle" data-col="sinceReset">—</td>
+                    <td data-row="kbdIdle" data-col="rom">—</td>
+                    <td data-row="kbdIdle" data-col="manual">—</td>
+                  </tr>
+                  <tr class="stats-subtotal-row">
+                    <th
+                      scope="row"
+                      title="Unpaused emulation time (Active Exec + Throttled Sleep + KBD Idle)"
+                    >
+                      Run Time
+                    </th>
+                    <td data-row="runTime" data-col="last1s">—</td>
+                    <td data-row="runTime" data-col="trim5s">—</td>
+                    <td data-row="runTime" data-col="sinceChange">—</td>
+                    <td data-row="runTime" data-col="sinceReset">—</td>
+                    <td data-row="runTime" data-col="rom">—</td>
+                    <td data-row="runTime" data-col="manual">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="stats-charts-section">
+              <div id="stats-crosshair-readout" class="stats-crosshair-readout is-idle">
+                Hover a chart to inspect per-second values
+              </div>
+              <div class="stats-charts-grid">
+                <div class="stats-chart-card">
+                  <div class="stats-chart-head">
+                    <span class="stats-chart-title">Guest Frequency</span>
+                    <span id="stats-legend-freq" class="stats-chart-legend">Freq —</span>
+                  </div>
+                  <canvas
+                    id="stats-chart-freq"
+                    class="stats-chart-canvas"
+                    width="320"
+                    height="104"
+                    aria-label="Guest Frequency 60-second history chart"
+                  ></canvas>
+                </div>
+                <div class="stats-chart-card">
+                  <div class="stats-chart-head">
+                    <span class="stats-chart-title">Host Efficiency</span>
+                    <span id="stats-legend-host" class="stats-chart-legend">Host/G — · Host —</span>
+                  </div>
+                  <canvas
+                    id="stats-chart-host"
+                    class="stats-chart-canvas"
+                    width="320"
+                    height="104"
+                    aria-label="Host Efficiency 60-second history chart"
+                  ></canvas>
+                </div>
+                <div class="stats-chart-card">
+                  <div class="stats-chart-head">
+                    <span class="stats-chart-title">Time / State Breakdown</span>
+                    <span id="stats-legend-state" class="stats-chart-legend"
+                      >Exec — · Sleep — · KBD —</span
+                    >
+                  </div>
+                  <canvas
+                    id="stats-chart-state"
+                    class="stats-chart-canvas"
+                    width="320"
+                    height="104"
+                    aria-label="State Breakdown 60-second stacked history chart"
+                  ></canvas>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <footer class="status-bar" aria-label="Emulator Status">
+        <div class="status-zone status-zone-cpu">
+          <div class="status-group" aria-label="Execution &amp; Throughput">
+            <span id="stat-state" class="stat-pill stat-state-pill">paused</span>
+            <span id="stat-speed-wrap" class="stat-pill-wrap">
+              <button
+                id="stat-speed"
+                type="button"
+                class="stat-pill stat-pill-trigger"
+                aria-pressed="false"
+                aria-describedby="stat-speed-tooltip"
+              >
+                0.00 MHz
+              </button>
+              <span id="stat-speed-tooltip" role="tooltip" class="stat-tooltip"
+                >Peak (since reset): — · ROM peak: —</span
+              >
+            </span>
+            <span id="stat-cycles-wrap" class="stat-pill-wrap">
+              <button
+                id="stat-cycles"
+                type="button"
+                class="stat-pill stat-pill-trigger"
+                aria-describedby="stat-cycles-tooltip"
+              >
+                0 cycles
+              </button>
+              <span id="stat-cycles-tooltip" role="tooltip" class="stat-tooltip"
+                >Exact: 0 cycles</span
+              >
+            </span>
+          </div>
+          <span class="status-sep" aria-hidden="true"></span>
+          <div class="status-group" aria-label="Runtime &amp; Diagnostics">
+            <span id="stat-mode" class="stat-pill">Interpreter</span>
+            <span
+              id="isolation-badge"
+              class="stat-badge"
+              title="SharedArrayBuffer active (zero-copy multi-threaded memory)"
+              >SAB</span
+            >
+            <button
+              id="stat-warnings"
+              type="button"
+              class="stat-pill stat-warn-pill"
+              hidden
+              title="Click to open Warning Log in Details"
+            >
+              0 warn
+            </button>
+            <button
+              id="stat-plugins"
+              type="button"
+              class="stat-pill stat-plugins-pill"
+              hidden
+              title="Active I/O plugins — click to configure"
+            >
+              I/O: 0
+            </button>
+          </div>
+        </div>
+
+        <div id="live-announcer" class="status-message" aria-live="polite"></div>
+
+        <div class="status-zone status-zone-io">
+          <div class="status-group" aria-label="Keyboard Input">
+            <button
+              id="stat-paste"
+              type="button"
+              class="stat-paste-pill"
+              hidden
+              title="Keystroke paste active — click to stop immediately"
+            >
+              Pasting… ×
+            </button>
+            <button
+              id="stat-kbd"
+              type="button"
+              class="stat-kbd-focus"
+              title="Keyboard unfocused — click to focus Hack screen"
+            >
+              KBD
+            </button>
+            <span
+              id="stat-kbd-key"
+              class="stat-pill stat-kbd-key"
+              title="Current Hack keyboard register RAM[24576]"
+              >— (0 / 0x00)</span
+            >
+            <button
+              id="btn-stat-caps"
+              type="button"
+              class="stat-toggle"
+              aria-pressed="false"
+              title="Hack Caps-Lock override (forces a–z to uppercase A–Z) — click to toggle"
+            >
+              CAPS
+            </button>
+          </div>
+          <span class="status-sep" aria-hidden="true"></span>
+          <div class="status-group" aria-label="Display">
+            <span id="stat-fps-wrap" class="stat-pill-wrap">
+              <button
+                id="stat-fps"
+                type="button"
+                class="stat-pill stat-pill-trigger"
+                aria-describedby="stat-fps-tooltip"
+              >
+                0 fps
+              </button>
+              <span id="stat-fps-tooltip" role="tooltip" class="stat-tooltip stat-tooltip-end"
+                >Display paused (0 fps)</span
+              >
+            </span>
+            <span id="stat-zoom" class="stat-pill">1x integer</span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Paste Keystrokes Modal -->
+    <dialog id="paste-dialog" closedby="any" aria-labelledby="paste-dialog-title">
+      <div class="dialog-panel">
+        <h1 id="paste-dialog-title" class="dialog-title">Paste Keystrokes</h1>
+        <p class="dialog-hint">
+          Supports ASCII text, newlines (Enter = 128), and backtick escapes such as
+          <code>`enter`</code>, <code>`esc`</code>, <code>`left`</code>, <code>`f1`</code>, or
+          <code>``</code> for a literal backtick.
+        </p>
+        <p id="paste-status" class="paste-status" role="status" aria-live="polite" hidden></p>
+        <label class="field-stack" for="paste-textarea">
+          <span class="field-stack-header">
+            <span>Keystroke Script</span>
+            <button id="btn-paste-clear-text" type="button" class="btn-link" disabled>
+              Clear Text
+            </button>
+          </span>
+          <textarea
+            id="paste-textarea"
+            rows="5"
+            class="textarea-input"
+            placeholder="Hello`enter`"
+            autofocus
+          ></textarea>
+        </label>
+        <label class="checkbox-row">
+          <input id="paste-send-release" type="checkbox" checked />
+          <span>Send key release (0) after each key</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="paste-persistent" type="checkbox" />
+          <span>Auto-paste on Reset (current ROM)</span>
+        </label>
+        <form method="dialog" class="dialog-actions">
+          <button id="btn-paste-stop" type="button" class="btn btn-paste-stop" hidden>
+            Stop Paste
+          </button>
+          <button value="cancel" type="submit" class="btn">Cancel</button>
+          <button id="btn-paste-save" value="save" type="submit" class="btn" hidden>Save</button>
+          <button id="btn-paste-start" value="start" type="submit" class="btn btn-primary" disabled>
+            Start Paste
+          </button>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Settings & Display Modal -->
+    <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dialog-title">
+      <div class="dialog-panel">
+        <h1 id="settings-dialog-title" class="dialog-title">Emulator &amp; Display Settings</h1>
+
+        <section class="settings-section">
+          <h2 class="section-heading">Hardware &amp; Safety</h2>
+          <label class="field-row" for="opt-exec-mode">
+            <span>Execution Engine</span>
+            <select id="opt-exec-mode" class="select-input">
+              <option value="1" selected>JS JIT (Recompiler)</option>
+              <option value="0">Reference Interpreter</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-auto-run" type="checkbox" checked />
+            <span>Auto-run on ROM load and Reset</span>
+          </label>
+          <label class="field-row" for="opt-illegal-mode">
+            <span>Illegal RAM / ROM Access</span>
+            <select id="opt-illegal-mode" class="select-input">
+              <option value="0" selected>Ignore (Max Speed)</option>
+              <option value="1">Warn (Count Faults)</option>
+              <option value="2">Stop (Halt on Fault)</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-hardware-alu" type="checkbox" />
+            <span>Hardware-compatible 64-pattern ALU (undocumented opcodes)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-allow-high-bit-jump" type="checkbox" />
+            <span>Allow bit-15 jump addresses in Warn/Stop (hardware PC[0..14] masking)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-detect-halt" type="checkbox" checked />
+            <span>Auto-detect program halt loops (pause at 0% CPU)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-smart-kbd-idle" type="checkbox" checked />
+            <span>Smart keyboard-idle sleep (0% CPU while waiting for key)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-vram-telemetry" type="checkbox" />
+            <span>Count VRAM writes (enables Full Screens/s metric)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-caps-lock" type="checkbox" />
+            <span>Caps-Lock uppercase override for Hack keyboard</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-capture-tab" type="checkbox" />
+            <span>Capture Tab key as ASCII 9 (non-standard Hack extension)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-fs-lock-esc" type="checkbox" />
+            <span id="opt-fs-lock-esc-label"
+              >Capture browser keys in fullscreen (Esc, F11, F6; Chromium — hold Esc to exit)</span
+            >
+          </label>
+        </section>
+
+        <section class="settings-section">
+          <h2 class="section-heading">Display &amp; Scaling</h2>
+          <label class="field-row" for="opt-ui-theme">
+            <span>UI Theme</span>
+            <select id="opt-ui-theme" class="select-input">
+              <option value="dark" selected>Dark</option>
+              <option value="light">Light</option>
+              <option value="system">System (Auto)</option>
+            </select>
+          </label>
+          <label class="field-row" for="opt-display-preset">
+            <span>Color Preset</span>
+            <select id="opt-display-preset" name="displayPreset" class="select-input">
+              <option value="default" selected>Hack Default</option>
+              <option value="sirius1">Sirius 1 / V9000 P39</option>
+              <option value="p1-cie">CIE P1/P39 Emerald</option>
+              <option value="p31">CRT P31 Terminal</option>
+              <option value="dark">Dark Mono</option>
+              <option value="amber">Amber P3</option>
+              <option value="custom" disabled hidden>Custom</option>
+            </select>
+          </label>
+          <div class="color-grid">
+            <label class="field-row" for="opt-fg-color">
+              <span>Foreground</span>
+              <input id="opt-fg-color" type="color" value="#000000" />
+            </label>
+            <label class="field-row" for="opt-bg-color">
+              <span>Background</span>
+              <input id="opt-bg-color" type="color" value="#ffffff" />
+            </label>
+            <button id="btn-swap-colors" type="button" class="btn" aria-pressed="false">
+              Swap fg/bg
+            </button>
+          </div>
+          <label class="field-row" for="opt-brightness">
+            <span>Brightness (<span id="val-brightness">100</span>%)</span>
+            <input id="opt-brightness" type="range" min="20" max="150" value="100" />
+          </label>
+          <label class="field-row" for="opt-contrast">
+            <span>Contrast (<span id="val-contrast">100</span>%)</span>
+            <input id="opt-contrast" type="range" min="20" max="150" value="100" />
+          </label>
+          <label class="field-row" for="opt-interp">
+            <span>Scaling Filter</span>
+            <select id="opt-interp" class="select-input">
+              <option value="nearest" selected>Nearest Neighbor (Crisp)</option>
+              <option value="bilinear">Bilinear</option>
+              <option value="bicubic">Bicubic</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-ignore-dpr" type="checkbox" checked />
+            <span>Pixel-accurate zoom (ignore OS display scaling)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="opt-freq-overlay" type="checkbox" />
+            <span>Show frequency overlay on screen (Alt+Shift+F cycles)</span>
+          </label>
+          <label class="field-row" for="opt-freq-overlay-corner">
+            <span>Frequency Overlay Corner</span>
+            <select id="opt-freq-overlay-corner" class="select-input">
+              <option value="top-left" selected>Top Left</option>
+              <option value="top-right">Top Right</option>
+              <option value="bottom-left">Bottom Left</option>
+              <option value="bottom-right">Bottom Right</option>
+            </select>
+          </label>
+        </section>
+
+        <section id="settings-plugins-section" class="settings-section">
+          <h2 class="section-heading">I/O Plugins (Non-Standard Extensions)</h2>
+          <label class="checkbox-row">
+            <input id="opt-plugins-enabled" type="checkbox" />
+            <span>Enable I/O plugins (0% overhead when off)</span>
+          </label>
+          <div id="plugins-list" class="plugins-list"></div>
+        </section>
+
+        <section class="settings-section">
+          <h2 class="section-heading">Preferences</h2>
+          <label class="checkbox-row">
+            <input id="opt-remember-settings" type="checkbox" />
+            <span>Remember settings in this browser (localStorage, no cookies)</span>
+          </label>
+        </section>
+
+        <div class="settings-footer">
+          <span id="settings-version" class="settings-version">—</span>
+          <form method="dialog" class="dialog-actions">
+            <button id="btn-reset-settings" type="button" class="btn">Reset Defaults</button>
+            <button value="close" type="submit" class="btn btn-primary" autofocus>Close</button>
+          </form>
+        </div>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
