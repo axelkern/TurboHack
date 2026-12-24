@@ -64,6 +64,13 @@ export const HIT_COUNTERS_OFFSET = 0x31000;
 export const HIT_COUNTERS_WORDS = HACK_MAX_ROM_WORDS;
 
 export const WASM_SCRATCH_OFFSET = 0x51000;
+export const WASM_SCRATCH_VRAM_WRITES = WASM_SCRATCH_OFFSET + 0;
+export const WASM_SCRATCH_FAST_HALT = WASM_SCRATCH_OFFSET + 4;
+export const WASM_SCRATCH_SOURCE_PC = WASM_SCRATCH_OFFSET + 8;
+export const WASM_SCRATCH_A = WASM_SCRATCH_OFFSET + 12;
+export const WASM_SCRATCH_D = WASM_SCRATCH_OFFSET + 16;
+export const WASM_SCRATCH_BUDGET = WASM_SCRATCH_OFFSET + 20;
+export const WASM_SCRATCH_INT32_LEN = 8;
 
 export const WARNING_LOG_HEADER_OFFSET = 0x57000;
 export const WARNING_LOG_HEADER_LEN = 4;
@@ -165,6 +172,8 @@ export const ExecutionMode = {
   JS_JIT_EXACT: 4,
   /** JS JIT falling back to exact single-cycle stepping while paste injection is active. */
   JS_JIT_PASTE: 5,
+  /** Wasm JIT falling back to JS JIT in Stage 1 (Warn/Stop, active plugins, or no WebAssembly). */
+  WASM_JIT_FALLBACK: 6,
 } as const;
 export type ExecutionModeValue = (typeof ExecutionMode)[keyof typeof ExecutionMode];
 
@@ -343,6 +352,22 @@ export function createSharedMemory(preferShared = true): SharedMemoryAllocation 
           isShared: true,
         };
       }
+    } catch {
+      // Fall through to standard ArrayBuffer fallback.
+    }
+  }
+
+  if (typeof WebAssembly !== 'undefined') {
+    try {
+      const wasmMemory = new WebAssembly.Memory({
+        initial: INITIAL_WASM_PAGES,
+        maximum: MAX_WASM_PAGES,
+      });
+      return {
+        wasmMemory,
+        buffer: wasmMemory.buffer,
+        isShared: false,
+      };
     } catch {
       // Fall through to standard ArrayBuffer fallback.
     }

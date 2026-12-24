@@ -186,6 +186,9 @@ export class RuntimeHost {
       type: 'INIT',
       buffer: this.allocation.buffer,
       isShared: this.allocation.isShared,
+      ...(this.allocation.isShared && this.allocation.wasmMemory
+        ? { wasmMemory: this.allocation.wasmMemory }
+        : {}),
     };
     this.cpuWorker.postMessage(initMsg);
     await readyPromise;

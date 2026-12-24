@@ -1,0 +1,1087 @@
+/**
+ * Purpose: Step 2 WebAssembly Recompiler runtime managing a 32,768-slot `WebAssembly.Table`,
+ * batched multi-region WASM module compilation, tail-call / loop-dispatcher execution over
+ * zero-copy `WebAssembly.Memory`, guard/PIC specialization, and exact-cycle Interpreter tail handoff.
+ * Public API: WasmJitRuntime, WasmJitRuntimeOptions.
+ * Usage: const wasm = new WasmJitRuntime(views, cpu, wasmMemory); wasm.onRomLoaded(len); wasm.runCycles(budget);
+ */
+
+import { isPasteActive } from '../../engine/memory/controlProtocol.js';
+import {
+  CpuFeatureFlag,
+  CtrlIndex,
+  IllegalAccessMode,
+  JIT_LOG_MAX_ENTRIES,
+  JitLogHeaderIndex,
+  MAX_ROM_WORDS,
+  StatusIndex,
+  TelemetryFlag,
+  WASM_SCRATCH_INT32_LEN,
+  WASM_SCRATCH_OFFSET,
+  type SharedMemoryViews,
+} from '../../engine/memory/memoryLayout.js';
+import {
+  DEFAULT_SAFEPOINT_POLL_CYCLES,
+  MAX_SAFEPOINT_POLL_CYCLES,
+  MIN_SAFEPOINT_POLL_CYCLES,
+} from '../../engine/runtime/pacing.js';
+import type { HackInterpreter, StepRunResult } from '../../platforms/hack/interpreter.js';
+import {
+  analyzeRom,
+  type RegionPlanOptions,
+  type RomStaticAnalysis,
+} from '../analyzer/staticAnalyzer.js';
+import { compileRegion } from '../pipeline.js';
+import { compileProfileKey, makeCompileProfile, type CompileProfile } from '../profile.js';
+import {
+  computeExactSafetyMargin,
+  countPlanInstrs,
+  formatRangeGuardSignature,
+  GUARD_RECOMPILE_THRESHOLD,
+  hasProfileableIndirectExit,
+  hasSwitchPcNode,
+  INDIRECT_PROFILE_SAMPLES,
+  IndirectState,
+  MAX_GUARD_MISS_BACKOFF,
+  MAX_GUARD_RECOMPILES,
+  MAX_PIC_TARGETS,
+  MAX_PROFILE_CANDIDATE_BLOCKS,
+  MAX_PROFILE_CANDIDATE_INSTRS,
+  MAX_PROFILE_CANDIDATE_PREDS,
+  PIC_MIN_TARGET_HITS,
+  PIC_MIN_TOTAL_HITS,
+  type IndirectProfileBucket,
+} from '../runtimeUtils.js';
+import {
+  emitWasmDispatchModule,
+  emitWasmMissStubModule,
+  emitWasmRegionBatch,
+  WasmExitTag,
+  type WasmEmitOptions,
+  type WasmRegionBatchItem,
+} from './wasmEmitter.js';
+import { detectWasmCapabilities } from './wasmEncoder.js';
+
+/** Optional runtime configuration flags for `WasmJitRuntime` (primarily for testing). */
+export interface WasmJitRuntimeOptions {
+  readonly forceDisableTailCalls?: boolean;
+}
+
+type WasmDispatchFn = (pc: number, a: number, d: number, budget: number) => number;
+
+// Int32 indices into `views.buffer` starting at `WASM_SCRATCH_OFFSET`.
+const SCRATCH_VRAM_WRITES = 0;
+const SCRATCH_FAST_HALT = 1;
+const SCRATCH_SOURCE_PC = 2;
+const SCRATCH_A = 3;
+const SCRATCH_D = 4;
+const SCRATCH_BUDGET = 5;
+
+let cachedMissStubFn: WebAssembly.ExportValue | null = null;
+const cachedDispatchModules = new Map<string, WebAssembly.Module>();
+
+function getMissStubFn(): WebAssembly.ExportValue {
+  if (cachedMissStubFn === null) {
+    const mod = new WebAssembly.Module(emitWasmMissStubModule() as BufferSource);
+    const inst = new WebAssembly.Instance(mod);
+    const fn = inst.exports.m;
+    if (typeof fn !== 'function') {
+      throw new Error('Internal WASM compiler error: miss stub export "m" missing');
+    }
+    cachedMissStubFn = fn;
+  }
+  return cachedMissStubFn;
+}
+
+function getDispatchModule(isSharedMemory: boolean, useTailCalls: boolean): WebAssembly.Module {
+  const key = `${isSharedMemory ? 1 : 0}:${useTailCalls ? 1 : 0}`;
+  let mod = cachedDispatchModules.get(key);
+  if (!mod) {
+    mod = new WebAssembly.Module(
+      emitWasmDispatchModule(isSharedMemory, useTailCalls) as BufferSource,
+    );
+    cachedDispatchModules.set(key, mod);
+  }
+  return mod;
+}
+
+function createFilledDispatchTable(missStub: WebAssembly.ExportValue): WebAssembly.Table {
+  try {
+    return new WebAssembly.Table({ initial: MAX_ROM_WORDS, element: 'anyfunc' }, missStub);
+  } catch {
+    const table = new WebAssembly.Table({ initial: MAX_ROM_WORDS, element: 'anyfunc' });
+    for (let i = 0; i < MAX_ROM_WORDS; i++) {
+      table.set(i, missStub);
+    }
+    return table;
+  }
+}
+
+interface WasmProfileCache {
+  readonly profileKey: number;
+  readonly profile: CompileProfile;
+  readonly table: WebAssembly.Table;
+  readonly dispatch: WasmDispatchFn;
+  readonly installedMask: Uint8Array;
+  readonly compiledMask: Uint8Array;
+  readonly compiledEntries: number[];
+  readonly guardMissCounts: Uint16Array;
+  readonly guardMissBackoff: Uint8Array;
+  readonly recompileCounts: Uint8Array;
+  readonly disabledRegEqMask: Uint8Array;
+  readonly guardSignatures: Map<number, string>;
+  readonly indirectState: Uint8Array;
+  readonly indirectProfiles: Map<number, IndirectProfileBucket>;
+  readonly guardMissTargets: Map<number, Map<number, number>>;
+  readonly prevPicTargets: Map<number, readonly number[]>;
+  compiledWords: number;
+  compiledRegions: number;
+  bgQueueCursor: number;
+}
+
+interface CompiledCandidate {
+  readonly structured: ReturnType<typeof compileRegion>['structured'];
+  readonly guards: ReturnType<typeof compileRegion>['guards'];
+  readonly emitOptions?: WasmEmitOptions;
+  readonly profilingIndirect: boolean;
+}
+
+/**
+ * Dynamic WebAssembly recompilation engine executing Stage 1 (`Ignore` mode) regions over
+ * zero-copy `WebAssembly.Memory` and synchronizing transparently with `HackInterpreter`.
+ */
+export class WasmJitRuntime {
+  private readonly views: SharedMemoryViews;
+  private readonly cpu: HackInterpreter;
+  private readonly wasmMemory: WebAssembly.Memory;
+  private readonly isSharedMemory: boolean;
+  private readonly useTailCalls: boolean;
+  private readonly scratch: Int32Array;
+  private readonly caches = new Map<number, WasmProfileCache>();
+
+  private readonly planOptions?: Partial<RegionPlanOptions>;
+  private readonly exactSafetyMargin: number;
+  private safepointPollCycles = DEFAULT_SAFEPOINT_POLL_CYCLES;
+  private analysis: RomStaticAnalysis | null = null;
+
+  jitCyclesExecuted = 0n;
+  interpreterFallbackCycles = 0n;
+  totalCompileTimeMs = 0;
+  guardRecompileCount = 0;
+  picRecompileCount = 0;
+
+  /**
+   * Constructs a WASM JIT runtime sharing `wasmMemory` and CPU state with `cpu`.
+   */
+  constructor(
+    views: SharedMemoryViews,
+    cpu: HackInterpreter,
+    wasmMemory: WebAssembly.Memory,
+    planOptions?: Partial<RegionPlanOptions>,
+    runtimeOptions?: WasmJitRuntimeOptions,
+  ) {
+    if (views.buffer !== wasmMemory.buffer) {
+      throw new Error('WasmJitRuntime requires views.buffer === wasmMemory.buffer');
+    }
+    this.views = views;
+    this.cpu = cpu;
+    this.wasmMemory = wasmMemory;
+    this.isSharedMemory =
+      typeof SharedArrayBuffer !== 'undefined' && wasmMemory.buffer instanceof SharedArrayBuffer;
+    this.useTailCalls = !runtimeOptions?.forceDisableTailCalls && detectWasmCapabilities().tailCall;
+    this.scratch = new Int32Array(views.buffer, WASM_SCRATCH_OFFSET, WASM_SCRATCH_INT32_LEN);
+    this.planOptions = planOptions;
+    this.exactSafetyMargin = computeExactSafetyMargin(planOptions);
+  }
+
+  /** Returns `true` when tail-call chaining (`return_call_indirect`) is active. */
+  isTailCallActive(): boolean {
+    return this.useTailCalls;
+  }
+
+  /** Returns the conservative trailing cycle margin delegated to `HackInterpreter` in exact mode. */
+  getExactSafetyMargin(): number {
+    return this.exactSafetyMargin;
+  }
+
+  /** Returns the active external-event safepoint poll quantum in cycles. */
+  getSafepointPollCycles(): number {
+    return this.safepointPollCycles;
+  }
+
+  /** Updates the external-event safepoint poll quantum, clamped to `[MIN, MAX]`. */
+  setSafepointPollCycles(cycles: number): void {
+    this.safepointPollCycles = Math.max(
+      MIN_SAFEPOINT_POLL_CYCLES,
+      Math.min(MAX_SAFEPOINT_POLL_CYCLES, cycles | 0),
+    );
+  }
+
+  /** Re-analyzes the loaded ROM and clears all compiled profile caches. */
+  onRomLoaded(romLength: number): void {
+    this.caches.clear();
+    this.jitCyclesExecuted = 0n;
+    this.interpreterFallbackCycles = 0n;
+    this.totalCompileTimeMs = 0;
+    this.guardRecompileCount = 0;
+    this.picRecompileCount = 0;
+    this.analysis = analyzeRom(this.views.rom, romLength);
+    this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
+    this.resetSharedJitLog();
+  }
+
+  /** Returns static analysis results for the currently loaded ROM, if available. */
+  getAnalysis(): RomStaticAnalysis | null {
+    return this.analysis;
+  }
+
+  /**
+   * Reads current runtime settings to form the active Stage 1 `CompileProfile`
+   * (always `IllegalAccessMode.IGNORE`, `pluginsEnabled = false`).
+   */
+  getActiveProfile(): CompileProfile {
+    const ctrl = this.views.ctrl;
+    const telemetry = ctrl[CtrlIndex.TELEMETRY_FLAGS] ?? 0;
+    const features = ctrl[CtrlIndex.CPU_FEATURE_FLAGS] ?? 0;
+    return makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      (telemetry & TelemetryFlag.COUNT_VRAM_WRITES) !== 0,
+      (features & CpuFeatureFlag.HARDWARE_ALU) !== 0,
+      this.views.isShared,
+      (features & CpuFeatureFlag.DISABLE_SPECULATIVE_GUARDS) === 0,
+      (features & CpuFeatureFlag.ALLOW_HIGH_BIT_JUMP) !== 0,
+      false,
+    );
+  }
+
+  /** Returns compiled ROM word count for the active compile profile. */
+  getCompiledWordCount(): number {
+    const cache = this.caches.get(compileProfileKey(this.getActiveProfile()));
+    return cache?.compiledWords ?? 0;
+  }
+
+  /** Returns compiled entry PCs in compile order for the active compile profile. */
+  getCompiledEntries(): readonly number[] {
+    const cache = this.caches.get(compileProfileKey(this.getActiveProfile()));
+    return cache?.compiledEntries ?? [];
+  }
+
+  /**
+   * Background incremental compilation scheduler: compiles up to `maxRegions` uncompiled
+   * priority entry points into a single batched multi-region WebAssembly module.
+   */
+  compileBackgroundBatch(maxRegions = 64): number {
+    if (!this.analysis || this.cpu.romLength === 0 || maxRegions <= 0) {
+      return 0;
+    }
+    const cache = this.getOrCreateCache(this.getActiveProfile());
+    this.ensureJitLogSynced(cache);
+    const entries = this.analysis.priorityEntryPcs;
+    const items: WasmRegionBatchItem[] = [];
+    const metas: { readonly entryPc: number; readonly candidate: CompiledCandidate }[] = [];
+    const seen = new Set<number>();
+
+    const t0 = performance.now();
+    while (cache.bgQueueCursor < entries.length && items.length < maxRegions) {
+      const entryPc = entries[cache.bgQueueCursor++];
+      if (entryPc === undefined || entryPc >= this.cpu.romLength || seen.has(entryPc)) {
+        continue;
+      }
+      if (cache.installedMask[entryPc] !== 0) {
+        continue;
+      }
+      seen.add(entryPc);
+      const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+      const candidate = this.compileWithSafetyFallback(this.analysis, entryPc, cache.profile, {
+        ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
+        ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+        allowIndirectProfile:
+          cache.profile.speculativeGuards &&
+          (cache.indirectState[entryPc] ?? IndirectState.IDLE) === IndirectState.IDLE,
+      });
+      items.push({
+        entryPc,
+        structured: candidate.structured,
+        profile: cache.profile,
+        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+      });
+      metas.push({ entryPc, candidate });
+    }
+
+    if (items.length === 0) {
+      return 0;
+    }
+
+    this.instantiateBatch(cache, items);
+    this.totalCompileTimeMs += performance.now() - t0;
+
+    for (const { entryPc, candidate } of metas) {
+      this.registerCompiledMeta(cache, entryPc, candidate, true);
+    }
+    return metas.length;
+  }
+
+  /**
+   * Compiles the region starting at `entryPc` (if not already cached) and installs it into
+   * the 32,768-slot `WebAssembly.Table`.
+   */
+  compileRegionForActiveProfile(entryPc: number): void {
+    if (!this.analysis) {
+      this.onRomLoaded(this.cpu.romLength);
+    }
+    const cache = this.getOrCreateCache(this.getActiveProfile());
+    const pc = entryPc & 0x7fff;
+    if (pc < this.cpu.romLength && cache.installedMask[pc] === 0) {
+      this.compileSingleEntry(cache, pc);
+    }
+  }
+
+  /**
+   * Executes up to `budget` cycles via compiled WASM regions.
+   * When `exactBudget` is `true`, delegates the trailing <= `exactSafetyMargin` cycles
+   * to `HackInterpreter` so `cycles` stops on the exact requested count.
+   * When `allowFastHalt` is `true` (and not `exactBudget`), static fast-halt regions return
+   * `suspectHalt: true` on the exact first pass so the host can confirm and park immediately.
+   */
+  runCycles(budget: number, exactBudget = false, allowFastHalt = false): StepRunResult {
+    if (budget <= 0) {
+      return { cyclesExecuted: 0, fault: null };
+    }
+
+    if (this.cpu.romLength === 0 || isPasteActive(this.views)) {
+      const res = this.cpu.runCycles(budget, false);
+      this.interpreterFallbackCycles += BigInt(res.cyclesExecuted);
+      return res;
+    }
+
+    if (!this.analysis) {
+      this.onRomLoaded(this.cpu.romLength);
+    }
+
+    const cache = this.getOrCreateCache(this.getActiveProfile());
+    this.views.status[StatusIndex.COMPILED_ROM_WORDS] = cache.compiledWords;
+    this.ensureJitLogSynced(cache);
+    this.cpu.syncKeyboardRegister();
+
+    const jitBudget = exactBudget ? budget - this.exactSafetyMargin : budget;
+    let totalExecuted = 0;
+
+    if (jitBudget > 0) {
+      const { ctrl, status, isShared, ram } = this.views;
+      const scratch = this.scratch;
+      const installedMask = cache.installedMask;
+      const dispatch = cache.dispatch;
+      const romLength = this.cpu.romLength;
+      const expectedEpoch = isShared
+        ? Atomics.load(ctrl, CtrlIndex.EXTERNAL_EVENT_EPOCH)
+        : (ctrl[CtrlIndex.EXTERNAL_EVENT_EPOCH] ?? 0);
+
+      const pollQuantum = this.safepointPollCycles;
+      let remainingTotal = jitBudget;
+      let pendingCycles = 0;
+      let sliceBudget = 0;
+      let a = this.cpu.regA;
+      let d = this.cpu.regD;
+      let pc = this.cpu.regPc & 0x7fff;
+
+      scratch[SCRATCH_VRAM_WRITES] = 0;
+      scratch[SCRATCH_FAST_HALT] = allowFastHalt && !exactBudget ? 1 : 0;
+
+      while (remainingTotal > 0) {
+        sliceBudget = remainingTotal > pollQuantum ? pollQuantum : remainingTotal;
+        let remBudget = sliceBudget;
+
+        while (remBudget > 0) {
+          if (pc >= romLength) {
+            const ran = pendingCycles + (sliceBudget - remBudget);
+            pendingCycles = 0;
+            remainingTotal -= sliceBudget - remBudget;
+            totalExecuted += this.commitStateDeltas(a, d, pc, status, ran);
+            const stepFault = this.cpu.stepOne();
+            if (stepFault) {
+              return { cyclesExecuted: totalExecuted, fault: stepFault };
+            }
+            totalExecuted += 1;
+            this.interpreterFallbackCycles += 1n;
+            remainingTotal -= 1;
+            remBudget -= 1;
+            sliceBudget = remBudget;
+            a = this.cpu.regA;
+            d = this.cpu.regD;
+            pc = this.cpu.regPc & 0x7fff;
+            continue;
+          }
+
+          if (installedMask[pc] === 0) {
+            this.compileSingleEntry(cache, pc, ram, a, d);
+          }
+
+          const tagPc = dispatch(pc, a, d, remBudget);
+          a = scratch[SCRATCH_A] ?? 0;
+          d = scratch[SCRATCH_D] ?? 0;
+          remBudget = scratch[SCRATCH_BUDGET] ?? 0;
+          const nextPc = tagPc & 0x7fff;
+          const tag = tagPc >>> 16;
+
+          if (tag === WasmExitTag.CONTINUE) {
+            pc = nextPc;
+            continue;
+          }
+          if (tag === WasmExitTag.SUSPECT_HALT) {
+            totalExecuted += this.commitStateDeltas(
+              a,
+              d,
+              nextPc,
+              status,
+              pendingCycles + (sliceBudget - remBudget),
+            );
+            this.cpu.syncKeyboardRegister();
+            return { cyclesExecuted: totalExecuted, fault: null, suspectHalt: true };
+          }
+          if (tag === WasmExitTag.COMPILE_MISS) {
+            pc = nextPc;
+            if (pc < romLength) {
+              this.compileSingleEntry(cache, pc, ram, a, d);
+            }
+            continue;
+          }
+          const sourcePc = (scratch[SCRATCH_SOURCE_PC] ?? 0) & 0x7fff;
+          pc = nextPc;
+          if (tag === WasmExitTag.INDIRECT_PROFILE) {
+            this.recordIndirectSample(cache, sourcePc, nextPc);
+          } else if (tag === WasmExitTag.GUARD_FALLBACK) {
+            this.handleGuardFallback(cache, sourcePc, nextPc, remBudget <= 0);
+          }
+        }
+
+        const chunkRan = sliceBudget - remBudget;
+        pendingCycles += chunkRan;
+        remainingTotal -= chunkRan;
+        if (remainingTotal <= 0) {
+          break;
+        }
+        const currentEpoch = isShared
+          ? Atomics.load(ctrl, CtrlIndex.EXTERNAL_EVENT_EPOCH)
+          : (ctrl[CtrlIndex.EXTERNAL_EVENT_EPOCH] ?? 0);
+        if (currentEpoch !== expectedEpoch) {
+          break;
+        }
+      }
+
+      totalExecuted += this.commitStateDeltas(a, d, pc, status, pendingCycles);
+      this.cpu.syncKeyboardRegister();
+    }
+
+    if (exactBudget && totalExecuted < budget) {
+      const tail = budget - totalExecuted;
+      const tailRes = this.cpu.runCycles(tail, false);
+      this.interpreterFallbackCycles += BigInt(tailRes.cyclesExecuted);
+      return {
+        cyclesExecuted: totalExecuted + tailRes.cyclesExecuted,
+        fault: tailRes.fault,
+      };
+    }
+
+    return { cyclesExecuted: totalExecuted, fault: null };
+  }
+
+  private commitStateDeltas(
+    a: number,
+    d: number,
+    pc: number,
+    _status: Int32Array,
+    ran: number,
+  ): number {
+    this.cpu.regA = a;
+    this.cpu.regD = d;
+    this.cpu.regPc = pc & 0x7fff;
+    if (ran !== 0) {
+      this.cpu.cycles += BigInt(ran);
+      this.jitCyclesExecuted += BigInt(ran);
+    }
+    const vramDelta = this.scratch[SCRATCH_VRAM_WRITES] ?? 0;
+    if (vramDelta > 0) {
+      this.cpu.vramWrites += BigInt(vramDelta);
+      this.scratch[SCRATCH_VRAM_WRITES] = 0;
+    }
+    return ran;
+  }
+
+  private getOrCreateCache(profile: CompileProfile): WasmProfileCache {
+    const key = compileProfileKey(profile);
+    let cache = this.caches.get(key);
+    if (!cache) {
+      const table = createFilledDispatchTable(getMissStubFn());
+      const dispatchMod = getDispatchModule(this.isSharedMemory, this.useTailCalls);
+      const dispatchInst = new WebAssembly.Instance(dispatchMod, {
+        env: { mem: this.wasmMemory, tbl: table },
+      });
+      const dispatch = dispatchInst.exports.d as WasmDispatchFn;
+      cache = {
+        profileKey: key,
+        profile,
+        table,
+        dispatch,
+        installedMask: new Uint8Array(MAX_ROM_WORDS),
+        compiledMask: new Uint8Array(MAX_ROM_WORDS),
+        compiledEntries: [],
+        guardMissCounts: new Uint16Array(MAX_ROM_WORDS),
+        guardMissBackoff: new Uint8Array(MAX_ROM_WORDS),
+        recompileCounts: new Uint8Array(MAX_ROM_WORDS),
+        disabledRegEqMask: new Uint8Array(MAX_ROM_WORDS),
+        guardSignatures: new Map<number, string>(),
+        indirectState: new Uint8Array(MAX_ROM_WORDS),
+        indirectProfiles: new Map<number, IndirectProfileBucket>(),
+        guardMissTargets: new Map<number, Map<number, number>>(),
+        prevPicTargets: new Map<number, readonly number[]>(),
+        compiledWords: 0,
+        compiledRegions: 0,
+        bgQueueCursor: 0,
+      };
+      this.caches.set(key, cache);
+    }
+    return cache;
+  }
+
+  private instantiateBatch(cache: WasmProfileCache, items: readonly WasmRegionBatchItem[]): void {
+    const binary = emitWasmRegionBatch(items, {
+      isSharedMemory: this.isSharedMemory,
+      useTailCalls: this.useTailCalls,
+    });
+    const mod = new WebAssembly.Module(binary as BufferSource);
+    new WebAssembly.Instance(mod, {
+      env: { mem: this.wasmMemory, tbl: cache.table },
+    });
+  }
+
+  private registerCompiledMeta(
+    cache: WasmProfileCache,
+    entryPc: number,
+    candidate: CompiledCandidate,
+    isNewEntry: boolean,
+  ): void {
+    cache.installedMask[entryPc] = 1;
+    const sig = formatRangeGuardSignature(candidate.guards);
+    if (sig.length > 0) {
+      cache.guardSignatures.set(entryPc, sig);
+    } else {
+      cache.guardSignatures.delete(entryPc);
+    }
+    if (isNewEntry) {
+      cache.compiledRegions++;
+      cache.compiledEntries.push(entryPc);
+      if (candidate.profilingIndirect) {
+        cache.indirectState[entryPc] = IndirectState.PROFILING;
+      }
+    }
+    for (const pc of candidate.structured.coveredPcs) {
+      if (cache.compiledMask[pc] === 0) {
+        cache.compiledMask[pc] = 1;
+        cache.compiledWords++;
+      }
+    }
+    this.views.status[StatusIndex.COMPILED_ROM_WORDS] = cache.compiledWords;
+    if (isNewEntry) {
+      this.appendSharedJitLog(cache, entryPc);
+    }
+  }
+
+  private resetSharedJitLog(): void {
+    const { jitLogHeader, isShared } = this.views;
+    if (isShared) {
+      Atomics.store(jitLogHeader, JitLogHeaderIndex.ENTRY_COUNT, 0);
+      Atomics.store(jitLogHeader, JitLogHeaderIndex.PROFILE_KEY, 0);
+    } else {
+      jitLogHeader[JitLogHeaderIndex.ENTRY_COUNT] = 0;
+      jitLogHeader[JitLogHeaderIndex.PROFILE_KEY] = 0;
+    }
+  }
+
+  private ensureJitLogSynced(cache: WasmProfileCache): void {
+    const { jitLogHeader, jitLogEntries, isShared } = this.views;
+    const currentKey = isShared
+      ? Atomics.load(jitLogHeader, JitLogHeaderIndex.PROFILE_KEY)
+      : (jitLogHeader[JitLogHeaderIndex.PROFILE_KEY] ?? 0);
+    const currentCount = isShared
+      ? Atomics.load(jitLogHeader, JitLogHeaderIndex.ENTRY_COUNT)
+      : (jitLogHeader[JitLogHeaderIndex.ENTRY_COUNT] ?? 0);
+
+    if (currentKey === cache.profileKey && currentCount === cache.compiledEntries.length) {
+      return;
+    }
+
+    const len = Math.min(cache.compiledEntries.length, JIT_LOG_MAX_ENTRIES);
+    for (let i = 0; i < len; i++) {
+      jitLogEntries[i] = cache.compiledEntries[i] ?? 0;
+    }
+    if (isShared) {
+      Atomics.store(jitLogHeader, JitLogHeaderIndex.PROFILE_KEY, cache.profileKey);
+      Atomics.store(jitLogHeader, JitLogHeaderIndex.ENTRY_COUNT, len);
+    } else {
+      jitLogHeader[JitLogHeaderIndex.PROFILE_KEY] = cache.profileKey;
+      jitLogHeader[JitLogHeaderIndex.ENTRY_COUNT] = len;
+    }
+  }
+
+  private appendSharedJitLog(cache: WasmProfileCache, entryPc: number): void {
+    this.ensureJitLogSynced(cache);
+    const idx = cache.compiledEntries.length - 1;
+    if (idx < 0 || idx >= JIT_LOG_MAX_ENTRIES) {
+      return;
+    }
+    const { jitLogHeader, jitLogEntries, isShared } = this.views;
+    jitLogEntries[idx] = entryPc & 0x7fff;
+    if (isShared) {
+      Atomics.store(jitLogHeader, JitLogHeaderIndex.ENTRY_COUNT, idx + 1);
+    } else {
+      jitLogHeader[JitLogHeaderIndex.ENTRY_COUNT] = idx + 1;
+    }
+  }
+
+  private compileSingleEntry(
+    cache: WasmProfileCache,
+    entryPc: number,
+    liveRam?: Int16Array,
+    liveA?: number,
+    liveD?: number,
+  ): void {
+    const analysis = this.analysis;
+    if (!analysis) return;
+    const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+    const t0 = performance.now();
+    const candidate = this.compileWithSafetyFallback(analysis, entryPc, cache.profile, {
+      liveRam,
+      ...(liveA !== undefined ? { liveA } : {}),
+      ...(liveD !== undefined ? { liveD } : {}),
+      ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
+      ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+      allowIndirectProfile:
+        cache.profile.speculativeGuards &&
+        (cache.indirectState[entryPc] ?? IndirectState.IDLE) === IndirectState.IDLE,
+    });
+    this.instantiateBatch(cache, [
+      {
+        entryPc,
+        structured: candidate.structured,
+        profile: cache.profile,
+        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+      },
+    ]);
+    this.totalCompileTimeMs += performance.now() - t0;
+    this.registerCompiledMeta(cache, entryPc, candidate, true);
+  }
+
+  private recordIndirectSample(cache: WasmProfileCache, entryPc: number, targetPc: number): void {
+    const analysis = this.analysis;
+    if (!analysis || cache.indirectState[entryPc] !== IndirectState.PROFILING) {
+      return;
+    }
+    let bucket = cache.indirectProfiles.get(entryPc);
+    if (!bucket) {
+      bucket = { total: 0, counts: new Map<number, number>() };
+      cache.indirectProfiles.set(entryPc, bucket);
+    }
+    bucket.total++;
+    bucket.counts.set(targetPc, (bucket.counts.get(targetPc) ?? 0) + 1);
+    if (bucket.total < INDIRECT_PROFILE_SAMPLES) {
+      return;
+    }
+
+    cache.indirectProfiles.delete(entryPc);
+    const sorted = Array.from(bucket.counts.entries()).sort((a, b) => b[1] - a[1]);
+    const hotTargets: number[] = [];
+    let covered = 0;
+    for (const [tPc, hits] of sorted) {
+      if (hotTargets.length >= MAX_PIC_TARGETS || hits < PIC_MIN_TARGET_HITS) {
+        break;
+      }
+      hotTargets.push(tPc);
+      covered += hits;
+    }
+
+    if (covered < PIC_MIN_TOTAL_HITS || hotTargets.length === 0) {
+      this.reinstallRegion(cache, entryPc, {
+        liveRam: this.views.ram,
+        allowIndirectProfile: false,
+        skipStaticGuardEq: true,
+      });
+      cache.indirectState[entryPc] = IndirectState.MEGAMORPHIC;
+      cache.prevPicTargets.delete(entryPc);
+      return;
+    }
+
+    const prevTargets = cache.prevPicTargets.get(entryPc);
+    const unchangedSet =
+      prevTargets !== undefined && hotTargets.every((tPc) => prevTargets.includes(tPc));
+    const mergedTargets = unchangedSet ? [...prevTargets] : [...hotTargets];
+    if (prevTargets && !unchangedSet) {
+      for (const oldPc of prevTargets) {
+        if (mergedTargets.length >= MAX_PIC_TARGETS) break;
+        if (!mergedTargets.includes(oldPc)) {
+          mergedTargets.push(oldPc);
+        }
+      }
+    }
+
+    const res = this.reinstallRegion(cache, entryPc, {
+      liveRam: this.views.ram,
+      observedIndirectTargets: mergedTargets,
+      allowIndirectProfile: false,
+    });
+    if (res && (hasSwitchPcNode(res.structured.body) || res.guards.some((g) => g.kind === 'Eq'))) {
+      cache.indirectState[entryPc] = IndirectState.SPECIALIZED;
+      cache.prevPicTargets.set(entryPc, mergedTargets);
+      cache.guardMissCounts[entryPc] = 0;
+      if (unchangedSet) {
+        cache.guardMissBackoff[entryPc] = Math.min(
+          MAX_GUARD_MISS_BACKOFF,
+          (cache.guardMissBackoff[entryPc] ?? 0) + 1,
+        );
+        const rc = cache.recompileCounts[entryPc] ?? 0;
+        if (rc > 0) cache.recompileCounts[entryPc] = rc - 1;
+      } else {
+        cache.guardMissBackoff[entryPc] = 0;
+        this.picRecompileCount++;
+      }
+    } else {
+      cache.indirectState[entryPc] = IndirectState.MEGAMORPHIC;
+      cache.prevPicTargets.delete(entryPc);
+    }
+  }
+
+  private reinstallRegion(
+    cache: WasmProfileCache,
+    entryPc: number,
+    options: {
+      readonly liveRam?: Int16Array;
+      readonly liveA?: number;
+      readonly liveD?: number;
+      readonly allowRegEq?: boolean;
+      readonly allowRegEqA?: boolean;
+      readonly allowRegEqD?: boolean;
+      readonly observedIndirectTargets?: readonly number[];
+      readonly allowIndirectProfile: boolean;
+      readonly skipStaticGuardEq?: boolean;
+      readonly reportGuardFallback?: boolean;
+    },
+  ): CompiledCandidate | null {
+    const analysis = this.analysis;
+    if (!analysis) return null;
+    const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+    const effectiveOpts = {
+      ...options,
+      ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
+      ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+    };
+    const t0 = performance.now();
+    const candidate = this.compileWithSafetyFallback(
+      analysis,
+      entryPc,
+      cache.profile,
+      effectiveOpts,
+    );
+    this.instantiateBatch(cache, [
+      {
+        entryPc,
+        structured: candidate.structured,
+        profile: cache.profile,
+        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+      },
+    ]);
+    this.totalCompileTimeMs += performance.now() - t0;
+    this.registerCompiledMeta(cache, entryPc, candidate, false);
+    return candidate;
+  }
+
+  private handleGuardFallback(
+    cache: WasmProfileCache,
+    entryPc: number,
+    missedPc: number,
+    exhaustedBudgetInFallback: boolean,
+  ): void {
+    const analysis = this.analysis;
+    if (!analysis || !cache.profile.speculativeGuards) {
+      return;
+    }
+    const recompiles = cache.recompileCounts[entryPc] ?? 0;
+    if (recompiles >= MAX_GUARD_RECOMPILES) {
+      return;
+    }
+    const prevSig = cache.guardSignatures.get(entryPc);
+    const isIndirectSpec = cache.indirectState[entryPc] === IndirectState.SPECIALIZED;
+    const threshold = GUARD_RECOMPILE_THRESHOLD << (cache.guardMissBackoff[entryPc] ?? 0);
+
+    if (isIndirectSpec) {
+      let missMap = cache.guardMissTargets.get(entryPc);
+      if (!missMap) {
+        missMap = new Map<number, number>();
+        cache.guardMissTargets.set(entryPc, missMap);
+      }
+      missMap.set(missedPc, (missMap.get(missedPc) ?? 0) + 1);
+    }
+    const misses =
+      exhaustedBudgetInFallback && prevSig !== undefined
+        ? threshold
+        : (cache.guardMissCounts[entryPc] ?? 0) + 1;
+    if (misses < threshold) {
+      cache.guardMissCounts[entryPc] = misses;
+      return;
+    }
+
+    cache.guardMissCounts[entryPc] = 0;
+    const missMap = cache.guardMissTargets.get(entryPc);
+    cache.guardMissTargets.delete(entryPc);
+    cache.recompileCounts[entryPc] = recompiles + 1;
+
+    const hitRegA = prevSig?.includes('reg0=') === true;
+    const hitRegD = prevSig?.includes('reg1=') === true;
+    if (hitRegA) {
+      cache.disabledRegEqMask[entryPc] = (cache.disabledRegEqMask[entryPc] ?? 0) | 1;
+    }
+    if (hitRegD) {
+      cache.disabledRegEqMask[entryPc] = (cache.disabledRegEqMask[entryPc] ?? 0) | 2;
+    }
+    const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+
+    let rangeCandidate: CompiledCandidate | null = null;
+    if (prevSig) {
+      const isFinalAttempt = recompiles + 1 >= MAX_GUARD_RECOMPILES;
+      const t0 = performance.now();
+      rangeCandidate = this.compileWithSafetyFallback(analysis, entryPc, cache.profile, {
+        liveRam: this.views.ram,
+        ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
+        ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+        observedIndirectTargets: cache.prevPicTargets.get(entryPc),
+        allowIndirectProfile: false,
+        reportGuardFallback: !isFinalAttempt,
+      });
+      const nextSig = formatRangeGuardSignature(rangeCandidate.guards);
+      if (nextSig.length > 0 && nextSig !== prevSig) {
+        this.instantiateBatch(cache, [
+          {
+            entryPc,
+            structured: rangeCandidate.structured,
+            profile: cache.profile,
+            ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+          },
+        ]);
+        this.totalCompileTimeMs += performance.now() - t0;
+        this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
+        this.guardRecompileCount++;
+        return;
+      }
+      if (nextSig.length === 0 && !isIndirectSpec) {
+        this.instantiateBatch(cache, [
+          {
+            entryPc,
+            structured: rangeCandidate.structured,
+            profile: cache.profile,
+            ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+          },
+        ]);
+        this.totalCompileTimeMs += performance.now() - t0;
+        cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
+        this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
+        this.guardRecompileCount++;
+        return;
+      }
+      this.totalCompileTimeMs += performance.now() - t0;
+    }
+
+    if (isIndirectSpec) {
+      const prevTargets = cache.prevPicTargets.get(entryPc);
+      if (prevTargets && prevTargets.length < MAX_PIC_TARGETS && missMap && missMap.size > 0) {
+        let totalMisses = 0;
+        let topPc = -1;
+        let topHits = 0;
+        for (const [mPc, hits] of missMap) {
+          totalMisses += hits;
+          if (hits > topHits) {
+            topHits = hits;
+            topPc = mPc;
+          }
+        }
+        if (
+          topPc >= 0 &&
+          !prevTargets.includes(topPc) &&
+          totalMisses > 0 &&
+          topHits * 4 >= totalMisses * 3
+        ) {
+          const extendedTargets = [topPc, ...prevTargets];
+          const extRes = this.reinstallRegion(cache, entryPc, {
+            liveRam: this.views.ram,
+            observedIndirectTargets: extendedTargets,
+            allowIndirectProfile: false,
+            reportGuardFallback: recompiles + 1 < MAX_GUARD_RECOMPILES,
+          });
+          if (
+            extRes &&
+            (hasSwitchPcNode(extRes.structured.body) || extRes.guards.some((g) => g.kind === 'Eq'))
+          ) {
+            cache.indirectState[entryPc] = IndirectState.SPECIALIZED;
+            cache.prevPicTargets.set(entryPc, extendedTargets);
+            cache.guardMissBackoff[entryPc] = 0;
+            this.picRecompileCount++;
+            return;
+          }
+        }
+      }
+      if (recompiles + 1 >= MAX_GUARD_RECOMPILES) {
+        this.reinstallRegion(cache, entryPc, {
+          liveRam: this.views.ram,
+          allowIndirectProfile: false,
+          skipStaticGuardEq: true,
+          reportGuardFallback: false,
+        });
+        cache.indirectState[entryPc] = IndirectState.MEGAMORPHIC;
+        cache.prevPicTargets.delete(entryPc);
+        return;
+      }
+      const res = this.reinstallRegion(cache, entryPc, {
+        liveRam: this.views.ram,
+        allowIndirectProfile: true,
+        skipStaticGuardEq: true,
+      });
+      if (res?.profilingIndirect) {
+        cache.indirectState[entryPc] = IndirectState.PROFILING;
+        cache.indirectProfiles.delete(entryPc);
+      } else {
+        cache.indirectState[entryPc] = IndirectState.MEGAMORPHIC;
+        cache.prevPicTargets.delete(entryPc);
+      }
+      return;
+    }
+
+    cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
+    if (rangeCandidate) {
+      const t0 = performance.now();
+      this.instantiateBatch(cache, [
+        {
+          entryPc,
+          structured: rangeCandidate.structured,
+          profile: cache.profile,
+          emitOptions: { reportGuardFallback: false },
+        },
+      ]);
+      this.totalCompileTimeMs += performance.now() - t0;
+      this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
+    } else {
+      this.reinstallRegion(cache, entryPc, {
+        liveRam: this.views.ram,
+        allowIndirectProfile: false,
+        reportGuardFallback: false,
+      });
+    }
+  }
+
+  private compileWithSafetyFallback(
+    analysis: RomStaticAnalysis,
+    entryPc: number,
+    profile: CompileProfile,
+    options?: {
+      readonly liveRam?: Int16Array;
+      readonly liveA?: number;
+      readonly liveD?: number;
+      readonly allowRegEq?: boolean;
+      readonly allowRegEqA?: boolean;
+      readonly allowRegEqD?: boolean;
+      readonly observedIndirectTargets?: readonly number[];
+      readonly allowIndirectProfile?: boolean;
+      readonly skipStaticGuardEq?: boolean;
+      readonly reportGuardFallback?: boolean;
+    },
+  ): CompiledCandidate {
+    const compileOnce = (
+      activeProfile: CompileProfile,
+      planOptions?: Partial<RegionPlanOptions>,
+      allowProfile = false,
+    ): CompiledCandidate => {
+      const { plan, structured, guards } = compileRegion(
+        this.views.rom,
+        this.cpu.romLength,
+        analysis,
+        entryPc,
+        activeProfile,
+        {
+          planOptions,
+          ...(options?.liveRam ? { liveRam: options.liveRam } : {}),
+          ...(options?.liveA !== undefined ? { liveA: options.liveA } : {}),
+          ...(options?.liveD !== undefined ? { liveD: options.liveD } : {}),
+          ...(options?.allowRegEq !== undefined ? { allowRegEq: options.allowRegEq } : {}),
+          ...(options?.allowRegEqA !== undefined ? { allowRegEqA: options.allowRegEqA } : {}),
+          ...(options?.allowRegEqD !== undefined ? { allowRegEqD: options.allowRegEqD } : {}),
+          ...(options?.observedIndirectTargets
+            ? { observedIndirectTargets: options.observedIndirectTargets }
+            : {}),
+        },
+      );
+      const entryStaticId = plan.blocks[0]?.staticBlockId ?? -1;
+      const entryPreds =
+        entryStaticId >= 0 ? (analysis.blocks[entryStaticId]?.preds.length ?? 0) : 0;
+      const profilingIndirect =
+        allowProfile &&
+        activeProfile.speculativeGuards &&
+        !structured.hasLoop &&
+        !hasSwitchPcNode(structured.body) &&
+        !guards.some((g) => g.kind === 'Eq') &&
+        plan.blocks.length <= MAX_PROFILE_CANDIDATE_BLOCKS &&
+        countPlanInstrs(plan) <= MAX_PROFILE_CANDIDATE_INSTRS &&
+        entryPreds <= MAX_PROFILE_CANDIDATE_PREDS &&
+        hasProfileableIndirectExit(structured.body);
+      const emitOptions: WasmEmitOptions | undefined =
+        profilingIndirect || options?.reportGuardFallback === false
+          ? {
+              ...(profilingIndirect ? { profileIndirectExits: true } : {}),
+              ...(options?.reportGuardFallback === false ? { reportGuardFallback: false } : {}),
+            }
+          : undefined;
+      return {
+        structured,
+        guards,
+        ...(emitOptions ? { emitOptions } : {}),
+        profilingIndirect,
+      };
+    };
+
+    const primaryPlanOptions = options?.skipStaticGuardEq
+      ? { ...this.planOptions, enableGuardedTracing: false }
+      : this.planOptions;
+
+    try {
+      return compileOnce(profile, primaryPlanOptions, options?.allowIndirectProfile === true);
+    } catch (err) {
+      console.warn(
+        `[TurboHack WASM JIT] Speculative compile fallback at PC ${entryPc}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      const safeProfile = profile.speculativeGuards
+        ? makeCompileProfile(
+            IllegalAccessMode.IGNORE,
+            profile.countVramWrites,
+            profile.hardwareAlu,
+            profile.isShared,
+            false,
+            profile.allowHighBitJump,
+            false,
+          )
+        : profile;
+      try {
+        return compileOnce(safeProfile, this.planOptions, false);
+      } catch {
+        return compileOnce(
+          safeProfile,
+          {
+            ...this.planOptions,
+            maxAcyclicBlocks: 1,
+            maxContinuationHops: 0,
+            enableLinearFusion: false,
+            enableGuardedPointerSsa: false,
+            enableGuardedTracing: false,
+            enableIndirectLoopClosing: false,
+          },
+          false,
+        );
+      }
+    }
+  }
+}

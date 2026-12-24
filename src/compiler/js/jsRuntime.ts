@@ -36,14 +36,31 @@ import type {
 } from '../../platforms/hack/interpreter.js';
 import {
   analyzeRom,
-  DEFAULT_REGION_PLAN_OPTIONS,
-  MAX_LOOP_REGION_INSTRS,
   type RegionPlanOptions,
   type RomStaticAnalysis,
 } from '../analyzer/staticAnalyzer.js';
 import { compileRegion } from '../pipeline.js';
 import { compileProfileKey, makeCompileProfile, type CompileProfile } from '../profile.js';
-import type { StructuredNode } from '../structurer/structuredIr.js';
+import {
+  computeExactSafetyMargin,
+  countPlanInstrs,
+  EXACT_SAFETY_MARGIN,
+  formatRangeGuardSignature,
+  GUARD_RECOMPILE_THRESHOLD,
+  hasProfileableIndirectExit,
+  hasSwitchPcNode,
+  INDIRECT_PROFILE_SAMPLES,
+  IndirectState,
+  MAX_GUARD_MISS_BACKOFF,
+  MAX_GUARD_RECOMPILES,
+  MAX_PIC_TARGETS,
+  MAX_PROFILE_CANDIDATE_BLOCKS,
+  MAX_PROFILE_CANDIDATE_INSTRS,
+  MAX_PROFILE_CANDIDATE_PREDS,
+  PIC_MIN_TARGET_HITS,
+  PIC_MIN_TOTAL_HITS,
+  type IndirectProfileBucket,
+} from '../runtimeUtils.js';
 import {
   BlockExitCode,
   emitJsRegion,
@@ -52,110 +69,9 @@ import {
   type BlockFn,
 } from './jsEmitter.js';
 
-/** Default conservative cycle margin reserved for exact-cycle Interpreter tail completion. */
-export const EXACT_SAFETY_MARGIN = 300;
-
-const SAFETY_MARGIN_HEADROOM = 44;
-
-/**
- * Computes the conservative cycle margin reserved for exact-cycle Interpreter tail completion
- * based on the active region instruction budget (never below `EXACT_SAFETY_MARGIN`).
- */
-export function computeExactSafetyMargin(planOptions?: Partial<RegionPlanOptions>): number {
-  const maxAcyclic = planOptions?.maxAcyclicInstrs ?? DEFAULT_REGION_PLAN_OPTIONS.maxAcyclicInstrs;
-  const maxSingleRegion = Math.max(maxAcyclic, MAX_LOOP_REGION_INSTRS);
-  return Math.max(EXACT_SAFETY_MARGIN, maxSingleRegion + SAFETY_MARGIN_HEADROOM);
-}
-
-const GUARD_RECOMPILE_THRESHOLD = 16;
-const MAX_GUARD_RECOMPILES = 4;
-const MAX_GUARD_MISS_BACKOFF = 8; // Up to 16 << 8 = 4096 misses before re-checking a rare-blip PIC
-const INDIRECT_PROFILE_SAMPLES = 64;
-const MAX_PIC_TARGETS = 3;
-const PIC_MIN_TARGET_HITS = 3; // >= ~5% of 64 samples (captures 3rd hot jump-table arm like Life-128)
-const PIC_MIN_TOTAL_HITS = 52; // >= ~81% cumulative coverage across top <= 3 targets
-const MAX_PROFILE_CANDIDATE_BLOCKS = 3;
-const MAX_PROFILE_CANDIDATE_INSTRS = 40;
-const MAX_PROFILE_CANDIDATE_PREDS = 7;
-
-const IndirectState = {
-  IDLE: 0,
-  PROFILING: 1,
-  SPECIALIZED: 2,
-  MEGAMORPHIC: 3,
-} as const;
+export { EXACT_SAFETY_MARGIN, computeExactSafetyMargin };
 
 const compileMissStub: BlockFn = () => BlockExitCode.COMPILE_MISS;
-
-function formatRangeGuardSignature(guards: ReturnType<typeof compileRegion>['guards']): string {
-  const parts: string[] = [];
-  for (const g of guards) {
-    if (g.kind === 'Range') {
-      parts.push(`${g.ramAddr}:${g.minInclusive}..${g.maxExclusive}`);
-    } else if (g.kind === 'RegEq') {
-      parts.push(`reg${g.slot}=${g.expectedValue}`);
-    }
-  }
-  return parts.join(',');
-}
-
-function hasSwitchPcNode(node: StructuredNode): boolean {
-  switch (node.kind) {
-    case 'SwitchPc':
-      return true;
-    case 'Seq':
-      return node.nodes.some(hasSwitchPcNode);
-    case 'Loop':
-      return hasSwitchPcNode(node.body);
-    case 'If':
-      return (
-        hasSwitchPcNode(node.thenBranch) ||
-        (node.elseBranch !== null && hasSwitchPcNode(node.elseBranch))
-      );
-    case 'Guard':
-      return hasSwitchPcNode(node.fastBranch) || hasSwitchPcNode(node.fallbackBranch);
-    case 'DispatchLoop':
-      return node.cases.some((c) => hasSwitchPcNode(c.body));
-    default:
-      return false;
-  }
-}
-
-function hasProfileableIndirectExit(node: StructuredNode): boolean {
-  switch (node.kind) {
-    case 'Exit':
-      return node.target.kind === 'Indirect';
-    case 'Seq':
-      return node.nodes.some(hasProfileableIndirectExit);
-    case 'If':
-      return (
-        hasProfileableIndirectExit(node.thenBranch) ||
-        (node.elseBranch !== null && hasProfileableIndirectExit(node.elseBranch))
-      );
-    case 'Guard':
-      // Only profile the hot fast path; guard fallbacks already return GUARD_FALLBACK.
-      return hasProfileableIndirectExit(node.fastBranch);
-    case 'Loop':
-    case 'SwitchPc':
-    case 'DispatchLoop':
-    case 'ExitCond':
-    default:
-      return false;
-  }
-}
-
-function countPlanInstrs(plan: ReturnType<typeof compileRegion>['plan']): number {
-  let count = 0;
-  for (const b of plan.blocks) {
-    count += b.endPc - b.startPc;
-  }
-  return count;
-}
-
-interface IndirectProfileBucket {
-  total: number;
-  readonly counts: Map<number, number>;
-}
 
 interface ProfileCache {
   readonly profileKey: number;

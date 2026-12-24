@@ -1,7 +1,8 @@
 /**
- * Purpose: Differential verification suite asserting 100% bit- and cycle-exact equivalence
- * between `HackInterpreter` and `JsJitRuntime` across edge cases, 64-pattern ALU, safepoint
- * interrupts & register edits, built-in demos, seeded random programs, and local `roms/*`.
+ * Purpose: 3-way differential verification suite asserting 100% bit- and cycle-exact equivalence
+ * between `HackInterpreter`, `JsJitRuntime`, and Stage 1 `WasmJitRuntime` (`Ignore` mode) across
+ * edge cases, 64-pattern ALU, safepoint interrupts & register edits, built-in demos, seeded random
+ * programs, and local `roms/*`.
  */
 
 import fs from 'node:fs';
@@ -13,6 +14,7 @@ import {
   sampleWorkloadActivity,
 } from '../../benchmarks/romWorkloads.js';
 import { computeExactSafetyMargin, JsJitRuntime } from '../../src/compiler/js/jsRuntime.js';
+import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
 import { enqueuePasteSlice, isPasteActive } from '../../src/engine/memory/controlProtocol.js';
 import {
   attachMemoryViews,
@@ -54,6 +56,8 @@ function createHarness(
   readonly cpu: HackInterpreter;
   readonly jitCpu: HackInterpreter;
   readonly jit: JsJitRuntime;
+  readonly wasmCpu?: HackInterpreter;
+  readonly wasmJit?: WasmJitRuntime;
 } {
   const refAlloc = createSharedMemory(false);
   const refViews = attachMemoryViews(refAlloc.buffer, refAlloc.isShared);
@@ -66,12 +70,14 @@ function createHarness(
     (opts.hardwareAlu ? CpuFeatureFlag.HARDWARE_ALU : 0) |
     (opts.allowHighBitJump ? CpuFeatureFlag.ALLOW_HIGH_BIT_JUMP : 0);
 
-  for (const views of [refViews, jitViews]) {
+  const initViews = (views: typeof refViews): void => {
     views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = illegalMode;
     views.ctrl[CtrlIndex.TELEMETRY_FLAGS] = telemetry;
     views.ctrl[CtrlIndex.CPU_FEATURE_FLAGS] = features;
     views.input[InputIndex.KBD_KEYCODE] = opts.kbdCode ?? 0;
-  }
+  };
+  initViews(refViews);
+  initViews(jitViews);
 
   const cpu = new HackInterpreter(refViews);
   const jitCpu = new HackInterpreter(jitViews);
@@ -90,7 +96,29 @@ function createHarness(
     jitCpu.regD = opts.initialD;
   }
 
-  return { cpu, jitCpu, jit };
+  let wasmCpu: HackInterpreter | undefined;
+  let wasmJit: WasmJitRuntime | undefined;
+  if (illegalMode === IllegalAccessMode.IGNORE) {
+    const wasmAlloc = createSharedMemory(false);
+    if (wasmAlloc.wasmMemory) {
+      const wasmViews = attachMemoryViews(wasmAlloc.buffer, wasmAlloc.isShared);
+      initViews(wasmViews);
+      wasmCpu = new HackInterpreter(wasmViews);
+      wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
+      wasmCpu.loadRom(romInstructions);
+      wasmJit.onRomLoaded(romInstructions.length);
+      if (opts.initialA !== undefined) wasmCpu.regA = opts.initialA;
+      if (opts.initialD !== undefined) wasmCpu.regD = opts.initialD;
+    }
+  }
+
+  return {
+    cpu,
+    jitCpu,
+    jit,
+    ...(wasmCpu ? { wasmCpu } : {}),
+    ...(wasmJit ? { wasmJit } : {}),
+  };
 }
 
 function assertExactMatch(cpu: HackInterpreter, jitCpu: HackInterpreter, label: string): void {
@@ -118,8 +146,14 @@ function runDifferential(
   cycles: number,
   label: string,
   opts: DifferentialOptions = {},
-): { readonly cpu: HackInterpreter; readonly jitCpu: HackInterpreter; readonly jit: JsJitRuntime } {
-  const { cpu, jitCpu, jit } = createHarness(instructions, opts);
+): {
+  readonly cpu: HackInterpreter;
+  readonly jitCpu: HackInterpreter;
+  readonly jit: JsJitRuntime;
+  readonly wasmCpu?: HackInterpreter;
+  readonly wasmJit?: WasmJitRuntime;
+} {
+  const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(instructions, opts);
   const refRes = cpu.runCycles(cycles, false);
   const jitRes = jit.runCycles(cycles, true);
 
@@ -130,7 +164,24 @@ function runDifferential(
   if (opts.requireJitProgress && cycles > 512) {
     expect(jit.jitCyclesExecuted, `${label}: jitCyclesExecuted`).toBeGreaterThan(0n);
   }
-  return { cpu, jitCpu, jit };
+  if (wasmCpu && wasmJit) {
+    const wasmRes = wasmJit.runCycles(cycles, true);
+    expect(wasmRes.fault, `${label} [WASM]: return fault`).toEqual(refRes.fault);
+    expect(wasmRes.cyclesExecuted, `${label} [WASM]: return cyclesExecuted`).toBe(
+      refRes.cyclesExecuted,
+    );
+    assertExactMatch(cpu, wasmCpu, `${label} [WASM]`);
+    if (opts.requireJitProgress && cycles > 512) {
+      expect(wasmJit.jitCyclesExecuted, `${label} [WASM]: jitCyclesExecuted`).toBeGreaterThan(0n);
+    }
+  }
+  return {
+    cpu,
+    jitCpu,
+    jit,
+    ...(wasmCpu ? { wasmCpu } : {}),
+    ...(wasmJit ? { wasmJit } : {}),
+  };
 }
 
 describe('JS-JIT differential verification', () => {
@@ -237,24 +288,36 @@ describe('JS-JIT differential verification', () => {
     const rom = assembleHackAsm(lines.join('\n'));
 
     for (const shiftAmount of [0, 1, 5, 11, 15]) {
-      const { cpu, jitCpu, jit } = createHarness(rom.instructions);
+      const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom.instructions);
       cpu.views.ram[5] = shiftAmount;
       jitCpu.views.ram[5] = shiftAmount;
+      if (wasmCpu) wasmCpu.views.ram[5] = shiftAmount;
       cpu.runCycles(1000);
       jit.runCycles(1000, true);
       assertExactMatch(cpu, jitCpu, `shift-ladder-${shiftAmount}`);
       expect(jitCpu.views.ram[1]).toBe(((1 << shiftAmount) << 16) >> 16);
+      if (wasmCpu && wasmJit) {
+        wasmJit.runCycles(1000, true);
+        assertExactMatch(cpu, wasmCpu, `shift-ladder-${shiftAmount} [WASM]`);
+        expect(wasmCpu.views.ram[1]).toBe(((1 << shiftAmount) << 16) >> 16);
+      }
     }
   });
 
   it('handles safepoint interruption, mid-run register/RAM edits, VRAM telemetry, and SPSC paste', () => {
     const wave = assembleHackAsm(getBuiltinDemo('screen-wave').source);
-    const { cpu, jitCpu, jit } = createHarness(wave.instructions, { countVramWrites: true });
+    const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(wave.instructions, {
+      countVramWrites: true,
+    });
 
     // Bump epoch after 1,000 cycles vs uninterrupted run, edit D, and resume.
     cpu.runCycles(10_000);
     jit.runCycles(10_000, true);
     assertExactMatch(cpu, jitCpu, 'wave-pre-edit');
+    if (wasmCpu && wasmJit) {
+      wasmJit.runCycles(10_000, true);
+      assertExactMatch(cpu, wasmCpu, 'wave-pre-edit [WASM]');
+    }
 
     cpu.regD = 1234;
     jitCpu.regD = 1234;
@@ -266,6 +329,13 @@ describe('JS-JIT differential verification', () => {
     cpu.runCycles(12_000);
     jit.runCycles(12_000, true);
     assertExactMatch(cpu, jitCpu, 'wave-post-edit');
+    if (wasmCpu && wasmJit) {
+      wasmCpu.regD = 1234;
+      wasmCpu.views.ram[2] = 77;
+      wasmCpu.views.ctrl[CtrlIndex.EXTERNAL_EVENT_EPOCH] = 9;
+      wasmJit.runCycles(12_000, true);
+      assertExactMatch(cpu, wasmCpu, 'wave-post-edit [WASM]');
+    }
 
     // Verify dynamic safepoint poll stride (`setSafepointPollCycles`) preserves bit-/cycle-exact
     // parity across multiple quanta and clamps cleanly to [MIN, MAX].
@@ -593,11 +663,16 @@ describe('JS-JIT differential verification', () => {
         continue;
       }
 
-      const { jit } = runDifferential(rom.instructions, 200_000, `local:${file}`, {
+      const { jit, wasmJit } = runDifferential(rom.instructions, 200_000, `local:${file}`, {
         illegalMode: IllegalAccessMode.IGNORE,
         requireJitProgress: true,
       });
       expect(jit.jitCyclesExecuted, `local:${file}: JIT executed`).toBeGreaterThan(190_000n);
+      if (wasmJit) {
+        expect(wasmJit.jitCyclesExecuted, `local:${file} [WASM]: JIT executed`).toBeGreaterThan(
+          190_000n,
+        );
+      }
     }
   }, 30_000);
 
@@ -620,7 +695,7 @@ describe('JS-JIT differential verification', () => {
       }
 
       const snapshot = prepareLiveSnapshot(rom.instructions, file);
-      const { cpu, jitCpu, jit } = createHarness(rom.instructions, {
+      const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom.instructions, {
         illegalMode: IllegalAccessMode.IGNORE,
       });
       restoreLiveSnapshot(cpu, cpu.views, snapshot);
@@ -632,6 +707,17 @@ describe('JS-JIT differential verification', () => {
       expect(jitRes.cyclesExecuted, `active:${file}: cycles`).toBe(refRes.cyclesExecuted);
       assertExactMatch(cpu, jitCpu, `active:${file}`);
       expect(jit.jitCyclesExecuted, `active:${file}: JIT executed`).toBeGreaterThan(190_000n);
+
+      if (wasmCpu && wasmJit) {
+        restoreLiveSnapshot(wasmCpu, wasmCpu.views, snapshot);
+        const wasmRes = wasmJit.runCycles(200_000, true);
+        expect(wasmRes.fault, `active:${file} [WASM]: fault`).toEqual(refRes.fault);
+        expect(wasmRes.cyclesExecuted, `active:${file} [WASM]: cycles`).toBe(refRes.cyclesExecuted);
+        assertExactMatch(cpu, wasmCpu, `active:${file} [WASM]`);
+        expect(wasmJit.jitCyclesExecuted, `active:${file} [WASM]: JIT executed`).toBeGreaterThan(
+          190_000n,
+        );
+      }
 
       const activity = sampleWorkloadActivity(cpu, rom.instructions, 2000);
       expect(activity.uniquePcs, `active:${file}: uniquePcs`).toBeGreaterThanOrEqual(

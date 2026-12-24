@@ -55,28 +55,33 @@ describe('romWorkloads helpers', () => {
   it('parses CLI flags and formats benchmark rows cleanly', () => {
     expect(parseBenchArgs([])).toEqual({
       isolated: false,
+      engine: 'all',
       target: null,
       filter: null,
       json: false,
     });
     expect(parseBenchArgs(['--isolated'])).toEqual({
       isolated: true,
+      engine: 'all',
       target: null,
       filter: null,
       json: false,
     });
-    expect(parseBenchArgs(['-i', '--filter', 'Pong'])).toEqual({
+    expect(parseBenchArgs(['-i', '--engine=wasm', '--filter', 'Pong'])).toEqual({
       isolated: true,
+      engine: 'wasm',
       target: null,
       filter: 'Pong',
       json: false,
     });
-    expect(parseBenchArgs(['--target=local:Pong.asm', '--json'])).toEqual({
+    expect(parseBenchArgs(['--engine', 'js', '--target=local:Pong.asm', '--json'])).toEqual({
       isolated: false,
+      engine: 'js',
       target: 'local:Pong.asm',
       filter: null,
       json: true,
     });
+    expect(() => parseBenchArgs(['--engine=bad'])).toThrow('Invalid --engine value');
 
     const row = formatBenchRow({
       name: 'local:Pong.asm',
@@ -90,24 +95,29 @@ describe('romWorkloads helpers', () => {
     expect(row).toContain('local:Pong.asm');
     expect(row).toContain('330.5 MHz');
     expect(row).toContain('6500.0 MHz');
-    expect(row).toContain('19.67x');
     expect(row).toContain('1021');
     expect(row).toContain('100%');
     expect(row).toContain('—');
 
-    const withHost = formatBenchRow({
+    const withWasm = formatBenchRow({
       name: 'local:Pong.asm',
       workload: 'Pong active play [5M..15M]',
       interpMhz: 330.5,
       jitMhz: 6500.0,
+      wasmMhz: 7800.0,
+      wasmVsJs: 1.2,
       speedup: 19.667,
       uniquePcs: 1021,
       compiledPct: 100,
       estHostGhz: 3.55,
       hostCyclesPerGuest: 0.546,
+      wasmHostCyclesPerGuest: 0.455,
     });
-    expect(withHost).toContain('~3.55GHz');
-    expect(withHost).toContain('~0.55cyc');
+    expect(withWasm).toContain('7800.0 MHz');
+    expect(withWasm).toContain('1.20x');
+    expect(withWasm).toContain('~3.55GHz');
+    expect(withWasm).toContain('~0.55cyc');
+    expect(withWasm).toContain('~0.46cyc');
 
     const lowConf = formatBenchRow({
       name: 'local:Pong.asm',

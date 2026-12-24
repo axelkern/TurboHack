@@ -247,6 +247,16 @@ describe('settingsStore', () => {
     const loaded = loadPersistedSettings(store);
     expect(loaded).not.toBeNull();
     expect(loaded?.executionMode).toBe(ExecutionMode.INTERPRETER);
+    expect(
+      savePersistedSettings(
+        {
+          ...DEFAULT_PERSISTED_SETTINGS,
+          executionMode: ExecutionMode.WASM_JIT,
+        },
+        store,
+      ),
+    ).toBe(true);
+    expect(loadPersistedSettings(store)?.executionMode).toBe(ExecutionMode.WASM_JIT);
     expect(loaded?.illegalAccessMode).toBe(IllegalAccessMode.WARN);
     expect(loaded?.haltDetection).toBe(false);
     expect(loaded?.countVramWrites).toBe(true);

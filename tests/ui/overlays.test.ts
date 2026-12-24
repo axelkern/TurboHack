@@ -144,6 +144,7 @@ describe('overlay formatters', () => {
     expect(formatExecutionMode(ExecutionMode.JS_JIT_EXACT)).toBe('Interpreter (auto <0.1 MHz)');
     expect(formatExecutionMode(ExecutionMode.JS_JIT_PASTE)).toBe('Interpreter (auto paste)');
     expect(formatExecutionMode(ExecutionMode.WASM_JIT)).toBe('Wasm JIT');
+    expect(formatExecutionMode(ExecutionMode.WASM_JIT_FALLBACK)).toBe('JS JIT (Wasm fallback)');
     expect(formatExecutionMode(ExecutionMode.PROFILER)).toBe('Profiler');
   });
 
@@ -151,6 +152,9 @@ describe('overlay formatters', () => {
     expect(formatSafepointQuantum(4_096, ExecutionMode.JS_JIT)).toBe('4,096 (2^12)');
     expect(formatSafepointQuantum(65_536, ExecutionMode.JS_JIT)).toBe('65,536 (2^16)');
     expect(formatSafepointQuantum(1_048_576, ExecutionMode.WASM_JIT)).toBe('1,048,576 (2^20)');
+    expect(formatSafepointQuantum(1_048_576, ExecutionMode.WASM_JIT_FALLBACK)).toBe(
+      '1,048,576 (2^20)',
+    );
     expect(formatSafepointQuantum(50_000, ExecutionMode.JS_JIT)).toBe('50,000');
     expect(formatSafepointQuantum(0, ExecutionMode.JS_JIT)).toBe('—');
     expect(formatSafepointQuantum(65_536, ExecutionMode.INTERPRETER)).toBe('—');

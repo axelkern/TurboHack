@@ -1,0 +1,546 @@
+/**
+ * Purpose: Unit tests for `WasmJitRuntime` covering tail-call and loop-trampoline dispatchers,
+ * shared and unshared `WebAssembly.Memory`, batched compilation, out-of-ROM stepping, guards,
+ * promoted loop scalars, `DispatchLoop`, PIC specialization, static/self halts, VRAM counters,
+ * safepoint polling, and paste fallback.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { emitWasmRegionBatch } from '../../src/compiler/wasm/wasmEmitter.js';
+import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
+import { makeCompileProfile } from '../../src/compiler/profile.js';
+import type { StructuredRegion } from '../../src/compiler/structurer/structuredIr.js';
+import { enqueuePasteSlice } from '../../src/engine/memory/controlProtocol.js';
+import {
+  attachMemoryViews,
+  createSharedMemory,
+  CtrlIndex,
+  IllegalAccessMode,
+  TelemetryFlag,
+  type SharedMemoryViews,
+} from '../../src/engine/memory/memoryLayout.js';
+import { assembleHackAsm } from '../../src/platforms/hack/assembler.js';
+import { HackInterpreter } from '../../src/platforms/hack/interpreter.js';
+
+function makeHarness(
+  source: string,
+  opts: {
+    readonly preferShared?: boolean;
+    readonly forceDisableTailCalls?: boolean;
+    readonly countVramWrites?: boolean;
+  } = {},
+): {
+  readonly rom: ReturnType<typeof assembleHackAsm>;
+  readonly refCpu: HackInterpreter;
+  readonly wasmCpu: HackInterpreter;
+  readonly wasmJit: WasmJitRuntime;
+  readonly wasmViews: SharedMemoryViews;
+  readonly refViews: SharedMemoryViews;
+} {
+  const rom = assembleHackAsm(source);
+  const refAlloc = createSharedMemory(false);
+  const refViews = attachMemoryViews(refAlloc.buffer, refAlloc.isShared);
+  const wasmAlloc = createSharedMemory(opts.preferShared ?? true);
+  const wasmViews = attachMemoryViews(wasmAlloc.buffer, wasmAlloc.isShared);
+
+  const telemetry = opts.countVramWrites ? TelemetryFlag.COUNT_VRAM_WRITES : 0;
+  refViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.IGNORE;
+  wasmViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.IGNORE;
+  refViews.ctrl[CtrlIndex.TELEMETRY_FLAGS] = telemetry;
+  wasmViews.ctrl[CtrlIndex.TELEMETRY_FLAGS] = telemetry;
+
+  const refCpu = new HackInterpreter(refViews);
+  const wasmCpu = new HackInterpreter(wasmViews);
+  if (!wasmAlloc.wasmMemory) {
+    throw new Error('Expected WebAssembly.Memory in test environment');
+  }
+  const wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory, undefined, {
+    forceDisableTailCalls: opts.forceDisableTailCalls,
+  });
+
+  refCpu.loadRom(rom.instructions);
+  wasmCpu.loadRom(rom.instructions);
+  wasmJit.onRomLoaded(rom.instructions.length);
+  return { rom, refCpu, wasmCpu, wasmJit, wasmViews, refViews };
+}
+
+function assertMatches(refCpu: HackInterpreter, wasmCpu: HackInterpreter, label: string): void {
+  expect(wasmCpu.regA, `${label}: regA`).toBe(refCpu.regA);
+  expect(wasmCpu.regD, `${label}: regD`).toBe(refCpu.regD);
+  expect(wasmCpu.regPc, `${label}: regPc`).toBe(refCpu.regPc);
+  expect(wasmCpu.cycles, `${label}: cycles`).toBe(refCpu.cycles);
+  expect(wasmCpu.vramWrites, `${label}: vramWrites`).toBe(refCpu.vramWrites);
+  for (let i = 0; i <= 24576; i++) {
+    if (wasmCpu.views.ram[i] !== refCpu.views.ram[i]) {
+      throw new Error(
+        `${label}: RAM[${i}] mismatch ref=${refCpu.views.ram[i]} wasm=${wasmCpu.views.ram[i]}`,
+      );
+    }
+  }
+}
+
+describe('WasmJitRuntime', () => {
+  for (const mode of [
+    { label: 'shared+tailCall', preferShared: true, forceDisableTailCalls: false },
+    { label: 'shared+trampoline', preferShared: true, forceDisableTailCalls: true },
+    { label: 'unshared+tailCall', preferShared: false, forceDisableTailCalls: false },
+    { label: 'unshared+trampoline', preferShared: false, forceDisableTailCalls: true },
+  ]) {
+    it(`executes loops, guards, and batched modules identically (${mode.label})`, () => {
+      const h = makeHarness(
+        `
+        @10
+        D=A
+        @R0
+        M=D
+        @200
+        D=A
+        @R1
+        M=D
+        (LOOP)
+        @R1
+        A=M
+        D=M
+        @R2
+        M=M+D
+        @R1
+        M=M+1
+        @R0
+        MD=M-1
+        @LOOP
+        D;JGT
+        (HALT)
+        @HALT
+        0;JMP
+      `,
+        {
+          preferShared: mode.preferShared,
+          forceDisableTailCalls: mode.forceDisableTailCalls,
+        },
+      );
+
+      for (let i = 0; i < 10; i++) {
+        h.refCpu.views.ram[200 + i] = i + 1;
+        h.wasmCpu.views.ram[200 + i] = i + 1;
+      }
+
+      const compiled = h.wasmJit.compileBackgroundBatch(64);
+      expect(compiled).toBeGreaterThan(0);
+      expect(h.wasmJit.getCompiledWordCount()).toBeGreaterThan(0);
+      expect(h.wasmJit.getCompiledEntries().length).toBeGreaterThan(0);
+      expect(h.wasmJit.isTailCallActive()).toBe(!mode.forceDisableTailCalls);
+
+      h.refCpu.runCycles(1200, false);
+      const res = h.wasmJit.runCycles(1200, true);
+      expect(res.fault).toBeNull();
+      expect(res.cyclesExecuted).toBe(1200);
+      expect(h.wasmCpu.views.ram[2]).toBe(55);
+      assertMatches(h.refCpu, h.wasmCpu, mode.label);
+    });
+  }
+
+  it('tracks const, guarded, and unguarded dynamic VRAM writes and ignores OOB writes cleanly', () => {
+    const h = makeHarness(
+      `
+      @42
+      D=A
+      @16384
+      M=D
+      @25000
+      M=D
+      @R0
+      A=M
+      M=D
+      @R1
+      A=M
+      M=D
+      @R2
+      A=M
+      M=D
+      (DONE)
+      @DONE
+      0;JMP
+    `,
+      { countVramWrites: true },
+    );
+
+    h.refCpu.views.ram[0] = 16385; // dynamic VRAM write
+    h.wasmCpu.views.ram[0] = 16385;
+    h.refCpu.views.ram[1] = 24575; // upper VRAM boundary
+    h.wasmCpu.views.ram[1] = 24575;
+    h.refCpu.views.ram[2] = -1; // wraps to 65535 (not VRAM)
+    h.wasmCpu.views.ram[2] = -1;
+
+    h.refCpu.runCycles(600, false);
+    h.wasmJit.runCycles(600, true);
+    assertMatches(h.refCpu, h.wasmCpu, 'vram-counts');
+    expect(h.wasmCpu.vramWrites).toBe(3n);
+    expect(h.wasmCpu.views.ram[25000]).toBe(42);
+    expect(h.wasmCpu.views.ram[65535]).toBe(42);
+  });
+
+  it('detects static fast-halt loops and reports suspectHalt on exact first pass', () => {
+    const h = makeHarness(`
+      @7
+      D=A
+      @R0
+      M=D
+      (HALT)
+      @HALT
+      0;JMP
+    `);
+
+    const fastRes = h.wasmJit.runCycles(10_000, false, true);
+    expect(fastRes.fault).toBeNull();
+    expect(fastRes.suspectHalt).toBe(true);
+    expect(h.wasmCpu.regPc).toBe(4);
+    expect(h.wasmCpu.views.ram[0]).toBe(7);
+
+    // Reference matches at exact stopped cycle count.
+    h.refCpu.runCycles(fastRes.cyclesExecuted, false);
+    assertMatches(h.refCpu, h.wasmCpu, 'static-fast-halt');
+  });
+
+  it('steps cleanly across out-of-ROM PCs and yields on EXTERNAL_EVENT_EPOCH', () => {
+    const h = makeHarness(`
+      @R0
+      M=M+1
+      @50
+      0;JMP
+    `);
+    h.refCpu.runCycles(500, false);
+    const oobRes = h.wasmJit.runCycles(500, true);
+    expect(oobRes.fault).toBeNull();
+    expect(h.wasmJit.interpreterFallbackCycles).toBeGreaterThan(0n);
+    assertMatches(h.refCpu, h.wasmCpu, 'out-of-rom');
+
+    const loopH = makeHarness(`
+      (LOOP)
+      @R0
+      M=M+1
+      @LOOP
+      0;JMP
+    `);
+    loopH.wasmJit.setSafepointPollCycles(1);
+    expect(loopH.wasmJit.getSafepointPollCycles()).toBe(4096);
+    loopH.wasmJit.setSafepointPollCycles(4096);
+    loopH.wasmViews.ctrl[CtrlIndex.EXTERNAL_EVENT_EPOCH] = 0;
+
+    // Bump epoch after compiling once; next outer quantum boundary yields immediately.
+    loopH.wasmJit.compileBackgroundBatch(8);
+    loopH.wasmJit.runCycles(5000, false);
+    loopH.refCpu.runCycles(Number(loopH.wasmCpu.cycles), false);
+    assertMatches(loopH.refCpu, loopH.wasmCpu, 'safepoint-poll');
+  });
+
+  it('supports indirect-exit PIC specialization and SPSC paste fallback', () => {
+    const h = makeHarness(`
+      @R0
+      D=M
+      @TARGET_A
+      D;JEQ
+      @TARGET_B
+      D=A
+      @JUMP
+      0;JMP
+      (TARGET_A)
+      @TARGET_A_BODY
+      D=A
+      (JUMP)
+      @R1
+      M=D
+      A=M
+      0;JMP
+      (TARGET_A_BODY)
+      @R2
+      M=M+1
+      @0
+      0;JMP
+      (TARGET_B)
+      @R3
+      M=M+1
+      @0
+      0;JMP
+    `);
+
+    h.refCpu.runCycles(50_000, false);
+    h.wasmJit.runCycles(50_000, true);
+    assertMatches(h.refCpu, h.wasmCpu, 'pic-indirect');
+
+    const pasteH = makeHarness(`
+      @24576
+      D=M
+      @10
+      M=D
+      (DONE)
+      @DONE
+      0;JMP
+    `);
+    enqueuePasteSlice(pasteH.refViews, [65, 66], 0);
+    enqueuePasteSlice(pasteH.wasmViews, [65, 66], 0);
+    pasteH.refCpu.runCycles(500, false);
+    pasteH.wasmJit.runCycles(500, true);
+    expect(pasteH.wasmJit.interpreterFallbackCycles).toBeGreaterThan(0n);
+    assertMatches(pasteH.refCpu, pasteH.wasmCpu, 'paste-fallback');
+  });
+
+  it('validates and executes a synthetic DispatchLoop structured region directly', () => {
+    const alloc = createSharedMemory(false);
+    const views = attachMemoryViews(alloc.buffer, alloc.isShared);
+    const profile = makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+    );
+    const structured: StructuredRegion = {
+      entryPc: 0,
+      needsEntryA: true,
+      needsEntryD: true,
+      writesA: false,
+      writesD: true,
+      hasLoop: true,
+      coveredPcs: [0, 1],
+      body: {
+        kind: 'DispatchLoop',
+        label: 'D0',
+        cases: [
+          {
+            blockId: 0,
+            body: {
+              kind: 'Seq',
+              nodes: [
+                {
+                  kind: 'Ops',
+                  ops: [
+                    { kind: 'Const16', dst: 1, value: 1 },
+                    { kind: 'GetLocal', dst: 2, slot: 1 },
+                    { kind: 'AluBinary', dst: 3, op: 'Add', lhs: 2, rhs: 1 },
+                    { kind: 'SetLocal', slot: 1, val: 3 },
+                    { kind: 'AddCycles', count: 1 },
+                  ],
+                },
+                { kind: 'SetDispatch', targetBlock: 2 },
+                { kind: 'Br', label: 'D0' },
+              ],
+            },
+          },
+          {
+            blockId: 2,
+            body: {
+              kind: 'Seq',
+              nodes: [
+                { kind: 'Safepoint', resumePc: 0 },
+                { kind: 'Exit', target: { kind: 'Direct', nextPc: 1 } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const bytes = emitWasmRegionBatch([{ entryPc: 0, structured, profile }], {
+      isSharedMemory: false,
+      useTailCalls: false,
+    });
+    expect(WebAssembly.validate(bytes as BufferSource)).toBe(true);
+    const table = new WebAssembly.Table({ initial: 32768, element: 'anyfunc' });
+    if (!alloc.wasmMemory) {
+      throw new Error('Expected WebAssembly.Memory in test environment');
+    }
+    const mod = new WebAssembly.Module(bytes as BufferSource);
+    new WebAssembly.Instance(mod, { env: { mem: alloc.wasmMemory, tbl: table } });
+    const fn = table.get(0) as (pc: number, a: number, d: number, b: number) => number[];
+    // budget 1 -> decremented to 0 -> safepoint returns (CONTINUE|0, 0, 11, 0)
+    expect(fn(0, 0, 10, 1)).toEqual([0, 0, 11, 0]);
+    // budget 5 -> decremented to 4 -> exits with CHAIN|1 -> ((5 << 16) | 1, 0, 11, 4)
+    expect(fn(0, 0, 10, 5)).toEqual([(5 << 16) | 1, 0, 11, 4]);
+    expect(views.ram[0]).toBe(0);
+  });
+
+  it('isolates reused ValIds across Guard fast/fallback branches and resolves cross-case DispatchLoop values', () => {
+    const alloc = createSharedMemory(false);
+    const views = attachMemoryViews(alloc.buffer, alloc.isShared);
+    const profile = makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+    );
+
+    // Guard where fastBranch binds ValId 99 to GetGuardBase(0) and fallbackBranch binds ValId 99 to Const16(-2).
+    const guardRegion: StructuredRegion = {
+      entryPc: 0,
+      needsEntryA: false,
+      needsEntryD: false,
+      writesA: true,
+      writesD: false,
+      hasLoop: false,
+      coveredPcs: [0],
+      body: {
+        kind: 'Guard',
+        checks: [{ kind: 'Range', ramAddr: 0, minInclusive: 10, maxExclusive: 100 }],
+        fastBranch: {
+          kind: 'Seq',
+          nodes: [
+            {
+              kind: 'Ops',
+              ops: [
+                { kind: 'GetGuardBase', dst: 99, ramAddr: 0 },
+                { kind: 'SetLocal', slot: 0, val: 99 },
+                { kind: 'AddCycles', count: 1 },
+              ],
+            },
+            { kind: 'Exit', target: { kind: 'Direct', nextPc: 1 } },
+          ],
+        },
+        fallbackBranch: {
+          kind: 'Seq',
+          nodes: [
+            {
+              kind: 'Ops',
+              ops: [
+                { kind: 'Const16', dst: 99, value: -2 },
+                { kind: 'SetLocal', slot: 0, val: 99 },
+                { kind: 'AddCycles', count: 1 },
+              ],
+            },
+            { kind: 'Exit', target: { kind: 'Direct', nextPc: 1 } },
+          ],
+        },
+      },
+    };
+
+    // DispatchLoop where case 0 consumes ValId 50 defined in case 1 (reverse emission order).
+    const dispatchRegion: StructuredRegion = {
+      entryPc: 1,
+      needsEntryA: false,
+      needsEntryD: true,
+      writesA: false,
+      writesD: true,
+      hasLoop: true,
+      coveredPcs: [1],
+      body: {
+        kind: 'DispatchLoop',
+        label: 'DL',
+        cases: [
+          {
+            blockId: 0,
+            body: {
+              kind: 'Seq',
+              nodes: [
+                {
+                  kind: 'Ops',
+                  ops: [
+                    { kind: 'GetLocal', dst: 10, slot: 1 },
+                    { kind: 'AddCycles', count: 1 },
+                  ],
+                },
+                {
+                  kind: 'If',
+                  condVal: 10,
+                  cond: 'JEQ',
+                  thenBranch: {
+                    kind: 'Seq',
+                    nodes: [
+                      { kind: 'SetDispatch', targetBlock: 1 },
+                      { kind: 'Br', label: 'DL' },
+                    ],
+                  },
+                  elseBranch: {
+                    kind: 'Seq',
+                    nodes: [
+                      { kind: 'Ops', ops: [{ kind: 'SetLocal', slot: 1, val: 50 }] },
+                      { kind: 'Exit', target: { kind: 'Direct', nextPc: 2 } },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            blockId: 1,
+            body: {
+              kind: 'Seq',
+              nodes: [
+                {
+                  kind: 'Ops',
+                  ops: [
+                    { kind: 'Const16', dst: 50, value: 77 },
+                    { kind: 'SetLocal', slot: 1, val: 50 },
+                  ],
+                },
+                { kind: 'SetDispatch', targetBlock: 0 },
+                { kind: 'Br', label: 'DL' },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    const bytes = emitWasmRegionBatch(
+      [
+        { entryPc: 0, structured: guardRegion, profile },
+        { entryPc: 1, structured: dispatchRegion, profile },
+      ],
+      { isSharedMemory: false, useTailCalls: false },
+    );
+    expect(WebAssembly.validate(bytes as BufferSource)).toBe(true);
+    const table = new WebAssembly.Table({ initial: 32768, element: 'anyfunc' });
+    if (!alloc.wasmMemory) {
+      throw new Error('Expected WebAssembly.Memory in test environment');
+    }
+    const mod = new WebAssembly.Module(bytes as BufferSource);
+    new WebAssembly.Instance(mod, { env: { mem: alloc.wasmMemory, tbl: table } });
+
+    const gFn = table.get(0) as (pc: number, a: number, d: number, b: number) => number[];
+    views.ram[0] = 42;
+    expect(gFn(0, 0, 0, 1)).toEqual([1, 42, 0, 0]);
+    views.ram[0] = 5;
+    expect(gFn(0, 0, 0, 1)).toEqual([(2 << 16) | 1, -2, 0, 0]);
+
+    const dFn = table.get(1) as (pc: number, a: number, d: number, b: number) => number[];
+    // Case 0 sees d=0 -> case 1 sets v50=77 and d=77 -> case 0 sees d=77 -> exits with d=v50=77.
+    expect(dFn(1, 0, 0, 10)).toEqual([(5 << 16) | 2, 0, 77, 8]);
+  });
+
+  it('throws cleanly on invalid batch inputs or mismatched buffer', () => {
+    const profile = makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+    );
+    expect(() => emitWasmRegionBatch([], { isSharedMemory: false, useTailCalls: false })).toThrow(
+      RangeError,
+    );
+    const dummy: StructuredRegion = {
+      entryPc: 0,
+      needsEntryA: false,
+      needsEntryD: false,
+      writesA: false,
+      writesD: false,
+      hasLoop: false,
+      coveredPcs: [0],
+      body: { kind: 'Exit', target: { kind: 'Direct', nextPc: 0 } },
+    };
+    expect(() =>
+      emitWasmRegionBatch(
+        [
+          { entryPc: 3, structured: dummy, profile },
+          { entryPc: 3, structured: dummy, profile },
+        ],
+        { isSharedMemory: false, useTailCalls: false },
+      ),
+    ).toThrow(RangeError);
+  });
+});

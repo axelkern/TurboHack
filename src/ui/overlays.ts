@@ -235,6 +235,8 @@ export function formatExecutionMode(actualMode: number): string {
       return 'Interpreter (auto paste)';
     case ExecutionMode.WASM_JIT:
       return 'Wasm JIT';
+    case ExecutionMode.WASM_JIT_FALLBACK:
+      return 'JS JIT (Wasm fallback)';
     case ExecutionMode.PROFILER:
       return 'Profiler';
     default:
@@ -245,7 +247,9 @@ export function formatExecutionMode(actualMode: number): string {
 /** Formats the live adaptive JIT outer safepoint poll quantum (or `—` when not in JIT mode). */
 export function formatSafepointQuantum(cycles: number, actualMode: number): string {
   if (
-    (actualMode !== ExecutionMode.JS_JIT && actualMode !== ExecutionMode.WASM_JIT) ||
+    (actualMode !== ExecutionMode.JS_JIT &&
+      actualMode !== ExecutionMode.WASM_JIT &&
+      actualMode !== ExecutionMode.WASM_JIT_FALLBACK) ||
     cycles <= 0
   ) {
     return '—';
@@ -507,7 +511,9 @@ export class HudOverlayController {
           : '0';
       setText(this.compiledEl, `${pct}%`);
       const isJitMode =
-        snap.actualMode === ExecutionMode.JS_JIT || snap.actualMode === ExecutionMode.WASM_JIT;
+        snap.actualMode === ExecutionMode.JS_JIT ||
+        snap.actualMode === ExecutionMode.WASM_JIT ||
+        snap.actualMode === ExecutionMode.WASM_JIT_FALLBACK;
       setText(this.pollCyclesEl, formatSafepointQuantum(snap.safepointPollCycles, snap.actualMode));
       const pollTitle = isJitMode
         ? 'Dynamic outer JIT safepoint poll quantum (targets ~0.5 ms per host event check, range 4,096–1,048,576 cycles)'

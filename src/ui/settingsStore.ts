@@ -129,7 +129,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sanitizeExecutionMode(val: unknown): ExecutionModeValue {
-  if (val === ExecutionMode.INTERPRETER || val === ExecutionMode.JS_JIT) {
+  if (
+    val === ExecutionMode.INTERPRETER ||
+    val === ExecutionMode.JS_JIT ||
+    val === ExecutionMode.WASM_JIT
+  ) {
     return val;
   }
   return DEFAULT_PERSISTED_SETTINGS.executionMode;

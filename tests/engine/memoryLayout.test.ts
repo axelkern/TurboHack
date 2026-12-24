@@ -79,10 +79,16 @@ describe('memoryLayout', () => {
     expect(views.rom[0]).toBe(0);
   });
 
-  it('supports unshared ArrayBuffer fallback explicitly', () => {
+  it('supports unshared fallback explicitly using unshared WebAssembly.Memory when available', () => {
     const alloc = createSharedMemory(false);
     expect(alloc.isShared).toBe(false);
-    expect(alloc.wasmMemory).toBeNull();
+    expect(alloc.buffer).toBeInstanceOf(ArrayBuffer);
+    if (typeof WebAssembly !== 'undefined') {
+      expect(alloc.wasmMemory).toBeInstanceOf(WebAssembly.Memory);
+      expect(alloc.wasmMemory?.buffer).toBe(alloc.buffer);
+    } else {
+      expect(alloc.wasmMemory).toBeNull();
+    }
     const views = attachMemoryViews(alloc.buffer, alloc.isShared);
     expect(views.isShared).toBe(false);
   });

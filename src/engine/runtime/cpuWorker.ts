@@ -7,6 +7,8 @@
  */
 
 import { JsJitRuntime } from '../../compiler/js/jsRuntime.js';
+import { isWasmJitSupported } from '../../compiler/wasm/wasmEncoder.js';
+import { WasmJitRuntime } from '../../compiler/wasm/wasmRuntime.js';
 import { HackInterpreter } from '../../platforms/hack/interpreter.js';
 import { HACK_KBD_ADDR } from '../../platforms/hack/isa.js';
 import type { InitialRamSegment } from '../../platforms/hack/loader.js';
@@ -42,7 +44,10 @@ import {
   ErrorCode,
   ExecutionMode,
   HostClockFlag,
+  IllegalAccessMode,
+  INITIAL_WASM_PAGES,
   InputIndex,
+  MAX_WASM_PAGES,
   PASTE_FIFO_CAPACITY,
   ResetRamMode,
   StatusIndex,
@@ -74,6 +79,7 @@ export type CpuWorkerInbound =
       readonly type: 'INIT';
       readonly buffer: ArrayBufferLike;
       readonly isShared: boolean;
+      readonly wasmMemory?: WebAssembly.Memory;
     }
   | {
       readonly type: 'LOAD_ROM';
@@ -134,6 +140,7 @@ export type CpuWorkerOutbound =
 let views: SharedMemoryViews | null = null;
 let cpu: HackInterpreter | null = null;
 let jit: JsJitRuntime | null = null;
+let wasmJit: WasmJitRuntime | null = null;
 const pacing = new PacingController();
 const pollController = new SafepointPollController();
 const activeBurstTracker = new ActiveBurstRateTracker();
@@ -153,6 +160,7 @@ let fallbackParkedKind: 'kbd' | 'sleep' | null = null;
 let fallbackParkedSinceMs: number | null = null;
 let currentTargetHz = 0;
 let lastRequestedExecutionMode = -1;
+let lastEffectiveExecutionMode = -1;
 let lastPublishedPollCycles = -1;
 let lastCommandEpoch = 0;
 let lastInputEpoch = 0;
@@ -473,6 +481,7 @@ function processPendingCommands(nowMs: number): boolean {
       resetWorkerStateTimers(true);
       const resetPollCycles = pollController.getCycles();
       jit?.setSafepointPollCycles(resetPollCycles);
+      wasmJit?.setSafepointPollCycles(resetPollCycles);
       publishSafepointPollCycles(resetPollCycles);
       clockMeter.reset(nowMs, 0n);
       pacing.reanchor(nowMs);
@@ -499,6 +508,7 @@ function processPendingCommands(nowMs: number): boolean {
       resetWorkerStateTimers(true);
       const fullResetPollCycles = pollController.getCycles();
       jit?.setSafepointPollCycles(fullResetPollCycles);
+      wasmJit?.setSafepointPollCycles(fullResetPollCycles);
       publishSafepointPollCycles(fullResetPollCycles);
       clockMeter.reset(nowMs, 0n);
       pacing.reanchor(nowMs);
@@ -553,6 +563,7 @@ function processPendingCommands(nowMs: number): boolean {
         activeBurstTracker.reset();
         const modePollCycles = pollController.getCycles();
         jit?.setSafepointPollCycles(modePollCycles);
+        wasmJit?.setSafepointPollCycles(modePollCycles);
         publishSafepointPollCycles(modePollCycles);
         clockMeter.resetWindow(nowMs, cpu.cycles, cpu.vramWrites);
       }
@@ -594,6 +605,7 @@ function processPendingCommands(nowMs: number): boolean {
       clearFallbackPendingPaste();
       syncPasteClear(views);
       jit?.onRomLoaded(len);
+      wasmJit?.onRomLoaded(len);
       pollController.reset();
       activeBurstTracker.reset();
       resetWorkerStateTimers(true);
@@ -602,6 +614,7 @@ function processPendingCommands(nowMs: number): boolean {
       publishHostClockStatus(null);
       const loadPollCycles = pollController.getCycles();
       jit?.setSafepointPollCycles(loadPollCycles);
+      wasmJit?.setSafepointPollCycles(loadPollCycles);
       publishSafepointPollCycles(loadPollCycles);
       clockMeter.reset(nowMs, 0n);
       pacing.reanchor(nowMs);
@@ -676,16 +689,33 @@ function resolveEffectiveMode(requestedMode: number, targetHz: number): number {
     return ExecutionMode.PROFILER;
   }
   const pasteActive = isPasteActive(views);
-  if (requestedMode === ExecutionMode.JS_JIT && jit) {
+  const wantsJit =
+    requestedMode === ExecutionMode.JS_JIT || requestedMode === ExecutionMode.WASM_JIT;
+  if (wantsJit && (jit || wasmJit)) {
     if (pasteActive) {
       return ExecutionMode.JS_JIT_PASTE;
     }
     if (targetHz > 0 && targetHz < 100_000) {
       return ExecutionMode.JS_JIT_EXACT;
     }
-    return ExecutionMode.JS_JIT;
+    if (requestedMode === ExecutionMode.WASM_JIT) {
+      const illegalMode = loadInt32(views.ctrl, CtrlIndex.ILLEGAL_ACCESS_MODE, views.isShared);
+      if (wasmJit !== null && illegalMode === IllegalAccessMode.IGNORE && !mmioBus.isActive()) {
+        return ExecutionMode.WASM_JIT;
+      }
+      return jit !== null ? ExecutionMode.WASM_JIT_FALLBACK : ExecutionMode.INTERPRETER;
+    }
+    return jit !== null ? ExecutionMode.JS_JIT : ExecutionMode.INTERPRETER;
   }
   return ExecutionMode.INTERPRETER;
+}
+
+function isAnyJitMode(mode: number): boolean {
+  return (
+    mode === ExecutionMode.JS_JIT ||
+    mode === ExecutionMode.WASM_JIT ||
+    mode === ExecutionMode.WASM_JIT_FALLBACK
+  );
 }
 
 function runSabLoop(): void {
@@ -747,15 +777,29 @@ function runSabLoop(): void {
       clockMeter.resetWindow(nowMs, cpu.cycles, cpu.vramWrites);
     }
     const effectiveMode = resolveEffectiveMode(execMode, targetHz);
+    if (effectiveMode !== lastEffectiveExecutionMode) {
+      lastEffectiveExecutionMode = effectiveMode;
+      pollController.reset();
+      activeBurstTracker.reset();
+      const effPollCycles = pollController.getCycles();
+      jit?.setSafepointPollCycles(effPollCycles);
+      wasmJit?.setSafepointPollCycles(effPollCycles);
+      publishSafepointPollCycles(effPollCycles);
+      clockMeter.resetWindow(nowMs, cpu.cycles, cpu.vramWrites);
+    }
+    const isWasmActive = effectiveMode === ExecutionMode.WASM_JIT && wasmJit !== null;
+    const isJsJitActive =
+      (effectiveMode === ExecutionMode.JS_JIT ||
+        effectiveMode === ExecutionMode.WASM_JIT_FALLBACK) &&
+      jit !== null;
+    const isJitActive = isWasmActive || isJsJitActive;
     const sliceCycles = pacing.computeSliceCycles(
       targetHz,
       nowMs,
-      effectiveMode === ExecutionMode.JS_JIT ? 2_000_000 : 100_000,
+      isAnyJitMode(effectiveMode) ? 2_000_000 : 100_000,
     );
 
-    const allowFastHalt =
-      effectiveMode === ExecutionMode.JS_JIT && haltDetector.isHaltDetectionActive(views);
-    const isJitActive = effectiveMode === ExecutionMode.JS_JIT && jit !== null;
+    const allowFastHalt = isJitActive && haltDetector.isHaltDetectionActive(views);
     const telemetryBeforeSlice = Atomics.load(ctrl, CtrlIndex.TELEMETRY_FLAGS);
     const shouldTimeExec =
       isJitActive ||
@@ -763,9 +807,11 @@ function runSabLoop(): void {
       (telemetryBeforeSlice & TelemetryFlag.MEASURE_HOST_CLOCK) !== 0;
     const execStartMs = shouldTimeExec ? performance.now() : 0;
     const result =
-      isJitActive && jit
-        ? jit.runCycles(sliceCycles, false, allowFastHalt)
-        : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
+      isWasmActive && wasmJit
+        ? wasmJit.runCycles(sliceCycles, false, allowFastHalt)
+        : isJsJitActive && jit
+          ? jit.runCycles(sliceCycles, false, allowFastHalt)
+          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
     const execEndMs = shouldTimeExec ? performance.now() : 0;
     if (
       !result.fault &&
@@ -776,18 +822,21 @@ function runSabLoop(): void {
       if (shouldTimeExec) {
         activeBurstTracker.recordBurst(result.cyclesExecuted, execEndMs - execStartMs);
       }
-      if (isJitActive && jit) {
+      if (isJitActive) {
         const nextPollCycles = pollController.recordBurst(
           result.cyclesExecuted,
           execEndMs - execStartMs,
         );
-        jit.setSafepointPollCycles(nextPollCycles);
+        jit?.setSafepointPollCycles(nextPollCycles);
+        wasmJit?.setSafepointPollCycles(nextPollCycles);
         publishSafepointPollCycles(nextPollCycles);
       }
     }
     const compiled =
-      !result.fault && !result.suspectHalt && effectiveMode === ExecutionMode.JS_JIT
-        ? (jit?.compileBackgroundBatch(4) ?? 0)
+      !result.fault && !result.suspectHalt && isJitActive
+        ? isWasmActive
+          ? (wasmJit?.compileBackgroundBatch(16) ?? 0)
+          : (jit?.compileBackgroundBatch(4) ?? 0)
         : 0;
     const afterMs = shouldTimeExec && compiled === 0 ? execEndMs : performance.now();
     const sliceExecMs = Math.max(0, shouldTimeExec ? execEndMs - execStartMs : afterMs - nowMs);
@@ -989,20 +1038,36 @@ function runFallbackTick(): void {
   do {
     drainFallbackPendingPaste();
     const effectiveMode = resolveEffectiveMode(execMode, targetHz);
+    if (effectiveMode !== lastEffectiveExecutionMode) {
+      lastEffectiveExecutionMode = effectiveMode;
+      pollController.reset();
+      activeBurstTracker.reset();
+      const effPollCycles = pollController.getCycles();
+      jit?.setSafepointPollCycles(effPollCycles);
+      wasmJit?.setSafepointPollCycles(effPollCycles);
+      publishSafepointPollCycles(effPollCycles);
+      clockMeter.resetWindow(performance.now(), cpu.cycles, cpu.vramWrites);
+    }
     lastEffectiveMode = effectiveMode;
+    const isWasmActive = effectiveMode === ExecutionMode.WASM_JIT && wasmJit !== null;
+    const isJsJitActive =
+      (effectiveMode === ExecutionMode.JS_JIT ||
+        effectiveMode === ExecutionMode.WASM_JIT_FALLBACK) &&
+      jit !== null;
+    const isJitActive = isWasmActive || isJsJitActive;
     const sliceCycles = pacing.computeSliceCycles(
       targetHz,
       performance.now(),
-      effectiveMode === ExecutionMode.JS_JIT ? 2_000_000 : 100_000,
+      isAnyJitMode(effectiveMode) ? 2_000_000 : 100_000,
     );
-    const allowFastHalt =
-      effectiveMode === ExecutionMode.JS_JIT && haltDetector.isHaltDetectionActive(views);
-    const isJitActive = effectiveMode === ExecutionMode.JS_JIT && jit !== null;
+    const allowFastHalt = isJitActive && haltDetector.isHaltDetectionActive(views);
     const execStartMs = performance.now();
     const result =
-      isJitActive && jit
-        ? jit.runCycles(sliceCycles, false, allowFastHalt)
-        : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
+      isWasmActive && wasmJit
+        ? wasmJit.runCycles(sliceCycles, false, allowFastHalt)
+        : isJsJitActive && jit
+          ? jit.runCycles(sliceCycles, false, allowFastHalt)
+          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
     const execEndMs = performance.now();
     const sliceExecMs = Math.max(0, execEndMs - execStartMs);
     activeExecMs += sliceExecMs;
@@ -1013,17 +1078,22 @@ function runFallbackTick(): void {
       result.cyclesExecuted > 0
     ) {
       activeBurstTracker.recordBurst(result.cyclesExecuted, execEndMs - execStartMs);
-      if (isJitActive && jit) {
+      if (isJitActive) {
         const nextPollCycles = pollController.recordBurst(
           result.cyclesExecuted,
           execEndMs - execStartMs,
         );
-        jit.setSafepointPollCycles(nextPollCycles);
+        jit?.setSafepointPollCycles(nextPollCycles);
+        wasmJit?.setSafepointPollCycles(nextPollCycles);
         publishSafepointPollCycles(nextPollCycles);
       }
     }
-    if (!result.fault && !result.suspectHalt && effectiveMode === ExecutionMode.JS_JIT) {
-      jit?.compileBackgroundBatch(4);
+    if (!result.fault && !result.suspectHalt && isJitActive) {
+      if (isWasmActive) {
+        wasmJit?.compileBackgroundBatch(16);
+      } else {
+        jit?.compileBackgroundBatch(4);
+      }
     }
     if (result.fault) {
       halted = false;
@@ -1106,9 +1176,33 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
   const msg = event.data;
   switch (msg.type) {
     case 'INIT': {
-      views = attachMemoryViews(msg.buffer, msg.isShared);
+      let workerWasmMem: WebAssembly.Memory | null = null;
+      let activeBuffer: ArrayBufferLike = msg.buffer;
+      if (msg.isShared) {
+        workerWasmMem = msg.wasmMemory ?? null;
+        if (workerWasmMem) {
+          activeBuffer = workerWasmMem.buffer;
+        }
+      } else if (typeof WebAssembly !== 'undefined') {
+        try {
+          workerWasmMem = new WebAssembly.Memory({
+            initial: INITIAL_WASM_PAGES,
+            maximum: MAX_WASM_PAGES,
+          });
+          new Uint8Array(workerWasmMem.buffer).set(new Uint8Array(msg.buffer));
+          activeBuffer = workerWasmMem.buffer;
+        } catch {
+          workerWasmMem = null;
+          activeBuffer = msg.buffer;
+        }
+      }
+      views = attachMemoryViews(activeBuffer, msg.isShared);
       cpu = new HackInterpreter(views, mmioBus);
       jit = new JsJitRuntime(views, cpu, undefined, mmioBus);
+      wasmJit =
+        workerWasmMem && isWasmJitSupported()
+          ? new WasmJitRuntime(views, cpu, workerWasmMem)
+          : null;
       halted = false;
       waitingKbd = false;
       haltDetector.reset(true);
@@ -1122,6 +1216,10 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       currentTargetHz = views.ctrlF64[CtrlF64Index.TARGET_SPEED_HZ] ?? 0;
       lastRequestedExecutionMode =
         views.ctrl[CtrlIndex.EXECUTION_MODE] ?? ExecutionMode.INTERPRETER;
+      lastEffectiveExecutionMode = resolveEffectiveMode(
+        lastRequestedExecutionMode,
+        currentTargetHz,
+      );
       clockMeter.reset(performance.now(), 0n);
       lastPublishedPollCycles = -1;
       hostClockProbe = null;
@@ -1132,6 +1230,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       pollController.reset();
       const initPollCycles = pollController.getCycles();
       jit.setSafepointPollCycles(initPollCycles);
+      wasmJit?.setSafepointPollCycles(initPollCycles);
       publishSafepointPollCycles(initPollCycles);
       pacing.reanchor(performance.now());
 
@@ -1193,6 +1292,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
           activeBurstTracker.reset();
           const cfgPollCycles = pollController.getCycles();
           jit?.setSafepointPollCycles(cfgPollCycles);
+          wasmJit?.setSafepointPollCycles(cfgPollCycles);
           publishSafepointPollCycles(cfgPollCycles);
           clockMeter.resetWindow(performance.now(), cpu?.cycles ?? 0n, cpu?.vramWrites ?? 0n);
         }
@@ -1276,7 +1376,9 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       break;
     }
     case 'GET_JIT_ENTRIES': {
-      const entries = jit ? Array.from(jit.getCompiledEntries()) : [];
+      const effectiveMode = resolveEffectiveMode(lastRequestedExecutionMode, currentTargetHz);
+      const activeJit = effectiveMode === ExecutionMode.WASM_JIT && wasmJit ? wasmJit : jit;
+      const entries = activeJit ? Array.from(activeJit.getCompiledEntries()) : [];
       const out: CpuWorkerOutbound = { type: 'JIT_ENTRIES', entries };
       self.postMessage(out);
       break;
