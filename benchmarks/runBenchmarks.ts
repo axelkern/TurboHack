@@ -251,7 +251,7 @@ function runSingleTarget(
         : 0;
   }
 
-  // 3. WASM-JIT benchmark (identical warmup & snapshot)
+  // 3. WASM-JIT benchmark (pure demand-driven compilation + automatic hot-module consolidation)
   let wasmMhz: number | undefined;
   let wasmCompiledPct: number | undefined;
   if ((engine === 'all' || engine === 'wasm') && wasmJit !== null) {
@@ -259,9 +259,6 @@ function runSingleTarget(
     wasmJit.onRomLoaded(target.instructions.length);
     restoreLiveSnapshot(cpu, views, snapshot);
     runActiveWorkloadCycles((b) => wasmJit.runCycles(b, false), cpu, views, snapshot, JIT_WARMUP);
-    while (wasmJit.compileBackgroundBatch(64) > 0) {
-      // Drain priority queue in 64-region batched WASM modules.
-    }
     restoreLiveSnapshot(cpu, views, snapshot);
     runActiveWorkloadCycles(
       (b) => wasmJit.runCycles(b, false),

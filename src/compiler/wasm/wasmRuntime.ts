@@ -69,6 +69,12 @@ export interface WasmJitRuntimeOptions {
 
 type WasmDispatchFn = (pc: number, a: number, d: number, budget: number) => number;
 
+// Hot-working-set consolidation thresholds for eliminating cross-instance call_indirect overhead.
+const MIN_RELINK_HOT_REGIONS = 8;
+const MAX_RELINK_REGIONS = 4096;
+const RELINK_QUIET_CYCLES = 500_000;
+const RELINK_BURST_MIN_UNLINKED = 128;
+
 // Int32 indices into `views.buffer` starting at `WASM_SCRATCH_OFFSET`.
 const SCRATCH_VRAM_WRITES = 0;
 const SCRATCH_FAST_HALT = 1;
@@ -134,6 +140,10 @@ interface WasmProfileCache {
   readonly indirectProfiles: Map<number, IndirectProfileBucket>;
   readonly guardMissTargets: Map<number, Map<number, number>>;
   readonly prevPicTargets: Map<number, readonly number[]>;
+  readonly hotItems: Map<number, WasmRegionBatchItem>;
+  unlinkedHotCount: number;
+  cyclesSinceLastHotChange: number;
+  lastLinkedCount: number;
   compiledWords: number;
   compiledRegions: number;
   bgQueueCursor: number;
@@ -169,6 +179,7 @@ export class WasmJitRuntime {
   totalCompileTimeMs = 0;
   guardRecompileCount = 0;
   picRecompileCount = 0;
+  hotRelinkCount = 0;
 
   /**
    * Constructs a WASM JIT runtime sharing `wasmMemory` and CPU state with `cpu`.
@@ -225,6 +236,7 @@ export class WasmJitRuntime {
     this.totalCompileTimeMs = 0;
     this.guardRecompileCount = 0;
     this.picRecompileCount = 0;
+    this.hotRelinkCount = 0;
     this.analysis = analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
@@ -319,6 +331,21 @@ export class WasmJitRuntime {
       this.registerCompiledMeta(cache, entryPc, candidate, true);
     }
     return metas.length;
+  }
+
+  /**
+   * Consolidates all executed/demand-compiled regions for the active profile into a single
+   * linked WebAssembly module (when >= 2 hot regions are pending), returning the linked count.
+   */
+  relinkHotRegions(): number {
+    if (!this.analysis || this.cpu.romLength === 0) {
+      return 0;
+    }
+    const cache = this.caches.get(compileProfileKey(this.getActiveProfile()));
+    if (!cache || cache.unlinkedHotCount === 0) {
+      return 0;
+    }
+    return this.relinkCacheHotRegions(cache);
   }
 
   /**
@@ -457,6 +484,8 @@ export class WasmJitRuntime {
         const chunkRan = sliceBudget - remBudget;
         pendingCycles += chunkRan;
         remainingTotal -= chunkRan;
+        cache.cyclesSinceLastHotChange += chunkRan;
+        this.maybeRelinkHotRegions(cache);
         if (remainingTotal <= 0) {
           break;
         }
@@ -534,6 +563,10 @@ export class WasmJitRuntime {
         indirectProfiles: new Map<number, IndirectProfileBucket>(),
         guardMissTargets: new Map<number, Map<number, number>>(),
         prevPicTargets: new Map<number, readonly number[]>(),
+        hotItems: new Map<number, WasmRegionBatchItem>(),
+        unlinkedHotCount: 0,
+        cyclesSinceLastHotChange: 0,
+        lastLinkedCount: 0,
         compiledWords: 0,
         compiledRegions: 0,
         bgQueueCursor: 0,
@@ -638,6 +671,47 @@ export class WasmJitRuntime {
     }
   }
 
+  private recordHotItem(cache: WasmProfileCache, item: WasmRegionBatchItem): void {
+    cache.hotItems.set(item.entryPc, item);
+    cache.unlinkedHotCount++;
+    cache.cyclesSinceLastHotChange = 0;
+  }
+
+  private relinkCacheHotRegions(cache: WasmProfileCache): number {
+    const count = cache.hotItems.size;
+    if (count < 2 || count > MAX_RELINK_REGIONS) {
+      cache.unlinkedHotCount = 0;
+      return 0;
+    }
+    const t0 = performance.now();
+    this.instantiateBatch(cache, Array.from(cache.hotItems.values()));
+    this.totalCompileTimeMs += performance.now() - t0;
+    cache.lastLinkedCount = count;
+    cache.unlinkedHotCount = 0;
+    cache.cyclesSinceLastHotChange = 0;
+    this.hotRelinkCount++;
+    return count;
+  }
+
+  private maybeRelinkHotRegions(cache: WasmProfileCache): void {
+    if (
+      cache.unlinkedHotCount === 0 ||
+      cache.hotItems.size < MIN_RELINK_HOT_REGIONS ||
+      cache.hotItems.size > MAX_RELINK_REGIONS
+    ) {
+      return;
+    }
+    const quietThreshold = Math.max(MIN_RELINK_HOT_REGIONS, cache.lastLinkedCount >>> 3);
+    const burstThreshold = Math.max(RELINK_BURST_MIN_UNLINKED, cache.lastLinkedCount >>> 1);
+    if (
+      (cache.unlinkedHotCount >= quietThreshold &&
+        cache.cyclesSinceLastHotChange >= RELINK_QUIET_CYCLES) ||
+      cache.unlinkedHotCount >= burstThreshold
+    ) {
+      this.relinkCacheHotRegions(cache);
+    }
+  }
+
   private compileSingleEntry(
     cache: WasmProfileCache,
     entryPc: number,
@@ -659,15 +733,15 @@ export class WasmJitRuntime {
         cache.profile.speculativeGuards &&
         (cache.indirectState[entryPc] ?? IndirectState.IDLE) === IndirectState.IDLE,
     });
-    this.instantiateBatch(cache, [
-      {
-        entryPc,
-        structured: candidate.structured,
-        profile: cache.profile,
-        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
-      },
-    ]);
+    const item: WasmRegionBatchItem = {
+      entryPc,
+      structured: candidate.structured,
+      profile: cache.profile,
+      ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+    };
+    this.instantiateBatch(cache, [item]);
     this.totalCompileTimeMs += performance.now() - t0;
+    this.recordHotItem(cache, item);
     this.registerCompiledMeta(cache, entryPc, candidate, true);
   }
 
@@ -780,15 +854,15 @@ export class WasmJitRuntime {
       cache.profile,
       effectiveOpts,
     );
-    this.instantiateBatch(cache, [
-      {
-        entryPc,
-        structured: candidate.structured,
-        profile: cache.profile,
-        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
-      },
-    ]);
+    const item: WasmRegionBatchItem = {
+      entryPc,
+      structured: candidate.structured,
+      profile: cache.profile,
+      ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+    };
+    this.instantiateBatch(cache, [item]);
     this.totalCompileTimeMs += performance.now() - t0;
+    this.recordHotItem(cache, item);
     this.registerCompiledMeta(cache, entryPc, candidate, false);
     return candidate;
   }
@@ -857,29 +931,29 @@ export class WasmJitRuntime {
       });
       const nextSig = formatRangeGuardSignature(rangeCandidate.guards);
       if (nextSig.length > 0 && nextSig !== prevSig) {
-        this.instantiateBatch(cache, [
-          {
-            entryPc,
-            structured: rangeCandidate.structured,
-            profile: cache.profile,
-            ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
-          },
-        ]);
+        const item: WasmRegionBatchItem = {
+          entryPc,
+          structured: rangeCandidate.structured,
+          profile: cache.profile,
+          ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+        };
+        this.instantiateBatch(cache, [item]);
         this.totalCompileTimeMs += performance.now() - t0;
+        this.recordHotItem(cache, item);
         this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
         this.guardRecompileCount++;
         return;
       }
       if (nextSig.length === 0 && !isIndirectSpec) {
-        this.instantiateBatch(cache, [
-          {
-            entryPc,
-            structured: rangeCandidate.structured,
-            profile: cache.profile,
-            ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
-          },
-        ]);
+        const item: WasmRegionBatchItem = {
+          entryPc,
+          structured: rangeCandidate.structured,
+          profile: cache.profile,
+          ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+        };
+        this.instantiateBatch(cache, [item]);
         this.totalCompileTimeMs += performance.now() - t0;
+        this.recordHotItem(cache, item);
         cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
         this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
         this.guardRecompileCount++;
@@ -955,15 +1029,15 @@ export class WasmJitRuntime {
     cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
     if (rangeCandidate) {
       const t0 = performance.now();
-      this.instantiateBatch(cache, [
-        {
-          entryPc,
-          structured: rangeCandidate.structured,
-          profile: cache.profile,
-          emitOptions: { reportGuardFallback: false },
-        },
-      ]);
+      const item: WasmRegionBatchItem = {
+        entryPc,
+        structured: rangeCandidate.structured,
+        profile: cache.profile,
+        emitOptions: { reportGuardFallback: false },
+      };
+      this.instantiateBatch(cache, [item]);
       this.totalCompileTimeMs += performance.now() - t0;
+      this.recordHotItem(cache, item);
       this.registerCompiledMeta(cache, entryPc, rangeCandidate, false);
     } else {
       this.reinstallRegion(cache, entryPc, {

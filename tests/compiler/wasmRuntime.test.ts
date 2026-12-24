@@ -510,6 +510,149 @@ describe('WasmJitRuntime', () => {
     expect(dFn(1, 0, 0, 10)).toEqual([(5 << 16) | 2, 0, 77, 8]);
   });
 
+  it('automatically consolidates demand-compiled hot regions and re-consolidates on phase shifts', () => {
+    // Build a threaded-style ROM with two phases of 10 indirect dispatch handlers each.
+    // Phase 0 executes while RAM[0] === 0; Phase 1 activates when RAM[0] !== 0, mirroring
+    // a new BASIC program invoking previously uncompiled handlers.
+    const romLines: string[] = [
+      '(MAIN)',
+      '@R0',
+      'D=M',
+      '@PHASE1',
+      'D;JNE',
+      '@R1',
+      'D=M',
+      '@100',
+      'A=D+A',
+      'A=M',
+      '0;JMP',
+      '(PHASE1)',
+      '@R1',
+      'D=M',
+      '@110',
+      'A=D+A',
+      'A=M',
+      '0;JMP',
+    ];
+    for (let i = 0; i < 10; i++) {
+      romLines.push(
+        `(P0_${i})`,
+        `@${20 + i}`,
+        'M=M+1',
+        '@R1',
+        'MD=M+1',
+        '@10',
+        'D=D-A',
+        `@P0_OK_${i}`,
+        'D;JLT',
+        '@R1',
+        'M=0',
+        `(P0_OK_${i})`,
+        '@MAIN',
+        '0;JMP',
+      );
+    }
+    for (let i = 0; i < 10; i++) {
+      romLines.push(
+        `(P1_${i})`,
+        `@${40 + i}`,
+        'M=M+1',
+        '@R1',
+        'MD=M+1',
+        '@10',
+        'D=D-A',
+        `@P1_OK_${i}`,
+        'D;JLT',
+        '@R1',
+        'M=0',
+        `(P1_OK_${i})`,
+        '@MAIN',
+        '0;JMP',
+      );
+    }
+
+    const h = makeHarness(romLines.join('\n'));
+    for (let i = 0; i < 10; i++) {
+      const p0Pc = h.rom.symbols.get(`P0_${i}`) ?? 0;
+      const p1Pc = h.rom.symbols.get(`P1_${i}`) ?? 0;
+      h.refViews.ram[100 + i] = p0Pc;
+      h.wasmViews.ram[100 + i] = p0Pc;
+      h.refViews.ram[110 + i] = p1Pc;
+      h.wasmViews.ram[110 + i] = p1Pc;
+    }
+
+    // Phase 0: runs on demand (no compileBackgroundBatch call!), consolidates after quiet window.
+    expect(h.wasmJit.hotRelinkCount).toBe(0);
+    h.refCpu.runCycles(800_000, false);
+    const p0Res = h.wasmJit.runCycles(800_000, true);
+    expect(p0Res.fault).toBeNull();
+    expect(h.wasmJit.hotRelinkCount).toBeGreaterThanOrEqual(1);
+    assertMatches(h.refCpu, h.wasmCpu, 'relink-phase0');
+
+    // Phase 1: switches to 10 previously uncompiled handlers and triggers re-consolidation.
+    const relinksAfterP0 = h.wasmJit.hotRelinkCount;
+    h.refViews.ram[0] = 1;
+    h.wasmViews.ram[0] = 1;
+    h.refCpu.runCycles(800_000, false);
+    const p1Res = h.wasmJit.runCycles(800_000, true);
+    expect(p1Res.fault).toBeNull();
+    expect(h.wasmJit.hotRelinkCount).toBeGreaterThan(relinksAfterP0);
+    assertMatches(h.refCpu, h.wasmCpu, 'relink-phase1');
+
+    // Manual relinkHotRegions() is a clean no-op when nothing is pending.
+    expect(h.wasmJit.relinkHotRegions()).toBe(0);
+  });
+
+  it('preserves exact guard recompilation after manual hot-module consolidation', () => {
+    const h = makeHarness(`
+      @R0
+      D=M
+      @10
+      A=M
+      0;JMP
+      (TARGET_A)
+      @R3
+      M=M+1
+      @0
+      0;JMP
+      (TARGET_B)
+      @R1
+      A=M
+      D=M
+      @R2
+      M=D
+      @0
+      0;JMP
+    `);
+    const targetAPc = h.rom.symbols.get('TARGET_A') ?? 0;
+    const targetBPc = h.rom.symbols.get('TARGET_B') ?? 0;
+    h.refViews.ram[10] = targetAPc;
+    h.wasmViews.ram[10] = targetAPc;
+    h.refViews.ram[1] = 200;
+    h.wasmViews.ram[1] = 200;
+    h.refViews.ram[200] = 13;
+    h.wasmViews.ram[200] = 13;
+
+    h.refCpu.runCycles(500, false);
+    h.wasmJit.runCycles(500, true);
+    assertMatches(h.refCpu, h.wasmCpu, 'pre-relink-guard');
+
+    const linked = h.wasmJit.relinkHotRegions();
+    expect(linked).toBeGreaterThanOrEqual(2);
+
+    // Trigger indirect target switch + guarded pointer move after consolidation.
+    h.refViews.ram[10] = targetBPc;
+    h.wasmViews.ram[10] = targetBPc;
+    h.refViews.ram[1] = 16000;
+    h.wasmViews.ram[1] = 16000;
+    h.refViews.ram[16000] = 99;
+    h.wasmViews.ram[16000] = 99;
+
+    h.refCpu.runCycles(10_000, false);
+    h.wasmJit.runCycles(10_000, true);
+    assertMatches(h.refCpu, h.wasmCpu, 'post-relink-guard');
+  });
+
   it('throws cleanly on invalid batch inputs or mismatched buffer', () => {
     const profile = makeCompileProfile(
       IllegalAccessMode.IGNORE,

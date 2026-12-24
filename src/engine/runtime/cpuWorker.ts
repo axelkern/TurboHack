@@ -832,11 +832,10 @@ function runSabLoop(): void {
         publishSafepointPollCycles(nextPollCycles);
       }
     }
+    // WASM JIT compiles purely on demand and consolidates hot regions automatically.
     const compiled =
-      !result.fault && !result.suspectHalt && isJitActive
-        ? isWasmActive
-          ? (wasmJit?.compileBackgroundBatch(16) ?? 0)
-          : (jit?.compileBackgroundBatch(4) ?? 0)
+      !result.fault && !result.suspectHalt && isJsJitActive
+        ? (jit?.compileBackgroundBatch(4) ?? 0)
         : 0;
     const afterMs = shouldTimeExec && compiled === 0 ? execEndMs : performance.now();
     const sliceExecMs = Math.max(0, shouldTimeExec ? execEndMs - execStartMs : afterMs - nowMs);
@@ -1088,12 +1087,8 @@ function runFallbackTick(): void {
         publishSafepointPollCycles(nextPollCycles);
       }
     }
-    if (!result.fault && !result.suspectHalt && isJitActive) {
-      if (isWasmActive) {
-        wasmJit?.compileBackgroundBatch(16);
-      } else {
-        jit?.compileBackgroundBatch(4);
-      }
+    if (!result.fault && !result.suspectHalt && isJsJitActive) {
+      jit?.compileBackgroundBatch(4);
     }
     if (result.fault) {
       halted = false;
