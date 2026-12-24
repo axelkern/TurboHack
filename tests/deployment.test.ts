@@ -44,16 +44,20 @@ describe('GitHub Pages & Release configuration', () => {
 
   it('configures CI-gated Pages deploy and env-safe tag-matched Release workflows', () => {
     const deployWf = readRepoFile('.github/workflows/deploy-pages.yml');
+    expect(deployWf).toContain('actions/checkout@v7');
+    expect(deployWf).toContain('GIT_DEFAULT_HASH: sha256');
     expect(deployWf).toContain('fetch-depth: 0');
     expect(deployWf).toContain('npm run format:check');
     expect(deployWf).toContain('npm run typecheck');
     expect(deployWf).toContain('npm run lint');
     expect(deployWf).toContain('npm test');
     expect(deployWf).toContain('npm run build');
-    expect(deployWf).toContain('actions/upload-pages-artifact@v3');
-    expect(deployWf).toContain('actions/deploy-pages@v4');
+    expect(deployWf).toContain('actions/upload-pages-artifact@v5');
+    expect(deployWf).toContain('actions/deploy-pages@v5');
 
     const releaseWf = readRepoFile('.github/workflows/release.yml');
+    expect(releaseWf).toContain('actions/checkout@v7');
+    expect(releaseWf).toContain('GIT_DEFAULT_HASH: sha256');
     expect(releaseWf).toContain('fetch-depth: 0');
     expect(releaseWf).toContain('TAG_NAME: ${{ github.ref_name }}');
     expect(releaseWf).toContain('process.env.TAG_NAME !== expected');
