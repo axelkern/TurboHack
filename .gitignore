@@ -11,6 +11,7 @@ roms/
 doc/java/
 
 # Local draft notes & pre-public history backup (kept local-only)
+doc/INTERNAL.md
 doc/Emulator/
 doc/*.pdf
 doc/*.docx

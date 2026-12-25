@@ -17,15 +17,46 @@ function readRepoFile(relPath: string): string {
 }
 
 describe('GitHub Pages & Release configuration', () => {
-  it('ships MIT LICENSE and README referencing primary documentation', () => {
+  it('ships MIT LICENSE and README referencing live app and primary documentation', () => {
     const license = readRepoFile('LICENSE');
     expect(license).toContain('MIT License');
     expect(license).toContain('Copyright (c) 2026 Axel Kern');
 
     const readme = readRepoFile('README.md');
+    expect(readme).toContain('(https://axelkern.github.io/TurboHack/)');
     expect(readme).toContain('doc/FEATURES.md');
     expect(readme).toContain('doc/ARCHITECTURE.md');
-    expect(readme).toContain('GitHub Actions');
+    expect(readme).not.toContain('doc/INTERNAL.md');
+  });
+
+  it('keeps internal notes gitignored and absent from public documentation', () => {
+    const gitignore = readRepoFile('.gitignore');
+    expect(gitignore).toContain('doc/INTERNAL.md');
+
+    const forbiddenTerms = [
+      'pm100',
+      'hackem',
+      'doc/java/',
+      'HackComputer.java',
+      'Profiler.java',
+      'ScreenPreviewPanel',
+      'Nisan',
+      'Schocken',
+      'HacMan',
+      'HackBasic',
+      'SpaceInvaders',
+      'Raytracer_max',
+      'PongEndless',
+      'Hackenstein3d',
+      'TestDiagnostics.hack',
+      'doc/INTERNAL.md',
+    ];
+    for (const relPath of ['README.md', 'doc/FEATURES.md', 'doc/ARCHITECTURE.md']) {
+      const content = readRepoFile(relPath);
+      for (const term of forbiddenTerms) {
+        expect(content, `${relPath} should not contain "${term}"`).not.toContain(term);
+      }
+    }
   });
 
   it('includes static-hosting assets and relative Vite base for subpath deployments', () => {
