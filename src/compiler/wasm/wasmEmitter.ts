@@ -34,6 +34,7 @@ import type {
   StructuredNode,
   StructuredRegion,
 } from '../structurer/structuredIr.js';
+import { collectFusedEqSubs, type FusedEqSubs } from '../structurer/wrapElision.js';
 import {
   encodeActiveElemSegment,
   encodeFuncExport,
@@ -221,9 +222,15 @@ interface WasmTreeAnalysis {
   readonly singleAddCyclesCount: number;
   readonly opsBlockCount: number;
   readonly hasDispatchLoop: boolean;
+  readonly fusedEq: FusedEqSubs;
 }
 
-function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile): WasmTreeAnalysis {
+function collectWasmTreeAnalysis(
+  root: StructuredNode,
+  profile: CompileProfile,
+  precomputedFusedEq?: FusedEqSubs,
+): WasmTreeAnalysis {
+  const fusedEq = precomputedFusedEq ?? collectFusedEqSubs(root);
   const isStopMode = profile.illegalAccessMode === IllegalAccessMode.STOP;
   const opUseCounts = new Map<ValId, number>();
   const externalUseCounts = new Map<ValId, number>();
@@ -307,8 +314,8 @@ function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile):
         break;
       }
       case 'Guard': {
-        const fastStats = collectWasmTreeAnalysis(node.fastBranch, profile);
-        const fallbackStats = collectWasmTreeAnalysis(node.fallbackBranch, profile);
+        const fastStats = collectWasmTreeAnalysis(node.fastBranch, profile, fusedEq);
+        const fallbackStats = collectWasmTreeAnalysis(node.fallbackBranch, profile, fusedEq);
         for (const k of fastStats.crossBlockVals) crossBlockVals.add(k);
         for (const k of fallbackStats.crossBlockVals) crossBlockVals.add(k);
         lastOpsDefs = new Set<ValId>();
@@ -410,8 +417,14 @@ function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile):
               localDefs.add(op.dst);
               break;
             case 'AluBinary':
-              noteOpUse(op.lhs);
-              noteOpUse(op.rhs);
+              if (fusedEq.fusedSubOps.size > 0 && fusedEq.fusedSubOps.has(op)) {
+                // Prevent stack-forwarding operands into a skipped fused Sub op.
+                bumpExt(op.lhs);
+                bumpExt(op.rhs);
+              } else {
+                noteOpUse(op.lhs);
+                noteOpUse(op.rhs);
+              }
               localDefs.add(op.dst);
               break;
             case 'LoadRam': {
@@ -480,6 +493,7 @@ function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile):
     singleAddCyclesCount,
     opsBlockCount,
     hasDispatchLoop,
+    fusedEq,
   };
 }
 
@@ -685,7 +699,16 @@ function emitRegionBody(
     return idx;
   };
 
-  const emitCond = (condVal: ValId, cond: BranchCond): void => {
+  const emitCond = (condVal: ValId, cond: BranchCond, condNode?: StructuredNode): void => {
+    if (condNode && scan.fusedEq.fusedCondNodes.size > 0 && (cond === 'JEQ' || cond === 'JNE')) {
+      const fused = scan.fusedEq.fusedCondNodes.get(condNode);
+      if (fused) {
+        emitPushVal(fused.lhs);
+        emitPushVal(fused.rhs);
+        code.op(cond === 'JEQ' ? WasmOp.I32_EQ : WasmOp.I32_NE);
+        return;
+      }
+    }
     emitPushVal(condVal);
     switch (cond) {
       case 'JEQ':
@@ -1234,8 +1257,12 @@ function emitRegionBody(
             guardRamLocals.has(cand.constAddr)
           );
         case 'AluUnary':
-        case 'AluBinary':
           return skipDeadGuardAddrOps.has(cand.dst);
+        case 'AluBinary':
+          return (
+            skipDeadGuardAddrOps.has(cand.dst) ||
+            (scan.fusedEq.fusedSubOps.size > 0 && scan.fusedEq.fusedSubOps.has(cand))
+          );
         default:
           return false;
       }
@@ -1490,7 +1517,7 @@ function emitRegionBody(
             code.i32Const(0);
             emitPushVal(op.src);
             code.op(WasmOp.I32_SUB);
-            code.op(WasmOp.I32_EXTEND16_S);
+            if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
           } else if (op.op === 'Inc') {
             emitPushVal(op.src);
             code.i32Const(1);
@@ -1506,6 +1533,11 @@ function emitRegionBody(
           break;
         }
         case 'AluBinary': {
+          if (scan.fusedEq.fusedSubOps.size > 0 && scan.fusedEq.fusedSubOps.has(op)) {
+            guardPtrOrigins.delete(op.dst);
+            constMap.delete(op.dst);
+            break;
+          }
           const preOrig = precomputedOrigins.get(op.dst);
           if (preOrig) {
             guardPtrOrigins.set(op.dst, preOrig);
@@ -1539,7 +1571,7 @@ function emitRegionBody(
             code.op(WasmOp.I32_OR);
           } else {
             code.op(WasmOp.I32_SHL);
-            code.op(WasmOp.I32_EXTEND16_S);
+            if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
           }
           finishProducedVal(op.dst, opIdx);
           break;
@@ -2109,7 +2141,7 @@ function emitRegionBody(
         const savedGuardByteBase = new Map(guardByteBaseLocals);
         const savedGuardBounds = new Map(guardRangeBounds);
         const savedGuardPtrs = new Map(guardPtrOrigins);
-        emitCond(node.condVal, node.cond);
+        emitCond(node.condVal, node.cond, node);
         code.ifVoid();
         pushFrame({ kind: 'if' });
         emitNode(node.thenBranch, inGuardFallback, false, inDispatchLoop);
@@ -2203,7 +2235,7 @@ function emitRegionBody(
               code.i32Const(0);
               pushVal(op.src);
               code.op(WasmOp.I32_SUB);
-              code.op(WasmOp.I32_EXTEND16_S);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
             } else if (op.op === 'Inc') {
               pushVal(op.src);
               code.i32Const(1);
@@ -2232,7 +2264,7 @@ function emitRegionBody(
               code.op(WasmOp.I32_OR);
             } else {
               code.op(WasmOp.I32_SHL);
-              code.op(WasmOp.I32_EXTEND16_S);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
             }
             return;
           }
@@ -2384,7 +2416,7 @@ function emitRegionBody(
         let condComputed = false;
         const emitSelectCond = (): void => {
           if (!condComputed) {
-            emitCond(node.condVal, node.cond);
+            emitCond(node.condVal, node.cond, node);
             if (selectCount > 1) {
               code.localTee(selectCondLocal);
             }
@@ -2701,7 +2733,7 @@ function emitRegionBody(
         break;
       case 'ExitCond': {
         emitPromotedFlushes();
-        emitCond(node.condVal, node.cond);
+        emitCond(node.condVal, node.cond, node);
         code.ifVoid();
         pushFrame({ kind: 'if' });
         emitExit(node.trueTarget, node.coldExit, inGuardFallback, true, false);

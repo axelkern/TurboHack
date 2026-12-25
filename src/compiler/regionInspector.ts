@@ -73,9 +73,9 @@ function formatIrOp(op: IrOp): string {
     case 'SetPromoted':
       return `SetPromoted(m${op.slot}, v${op.val})`;
     case 'AluUnary':
-      return `v${op.dst} = ${op.op}(v${op.src})`;
+      return `v${op.dst} = ${op.op}(v${op.src})${op.noWrap16 ? ' [noWrap16]' : ''}`;
     case 'AluBinary':
-      return `v${op.dst} = ${op.op}(v${op.lhs}, v${op.rhs})`;
+      return `v${op.dst} = ${op.op}(v${op.lhs}, v${op.rhs})${op.noWrap16 ? ' [noWrap16]' : ''}`;
     case 'LoadRam': {
       const addrDesc = op.constAddr !== null ? `${op.regionTag}[${op.constAddr}]` : op.regionTag;
       const safeTag = op.vramGuardSafe ? ', vramSafe' : '';
@@ -202,7 +202,14 @@ export function formatStructuredRegion(structured: StructuredRegion): string {
           node.startPc !== undefined && node.endPc !== undefined
             ? ` [PC ${formatPcRangesDesc(node.startPc, node.endPc, node.pcRanges)}]`
             : '';
-        lines.push(`${indent}Ops(B${node.blockId ?? 0}${range}, ${node.ops.length} ops)`);
+        let noWrapCount = 0;
+        for (const op of node.ops) {
+          if ((op.kind === 'AluUnary' || op.kind === 'AluBinary') && op.noWrap16) noWrapCount++;
+        }
+        const noWrapTag = noWrapCount > 0 ? `, ${noWrapCount} noWrap16` : '';
+        lines.push(
+          `${indent}Ops(B${node.blockId ?? 0}${range}, ${node.ops.length} ops${noWrapTag})`,
+        );
         break;
       }
       case 'Loop': {
@@ -249,8 +256,16 @@ export function formatStructuredRegion(structured: StructuredRegion): string {
           .join(', ');
         const opCount = node.thenOps.length + node.elseOps.length;
         const opsTag = opCount > 0 ? `, ops=${opCount}` : '';
+        let noWrapCount = 0;
+        for (const op of node.thenOps) {
+          if ((op.kind === 'AluUnary' || op.kind === 'AluBinary') && op.noWrap16) noWrapCount++;
+        }
+        for (const op of node.elseOps) {
+          if ((op.kind === 'AluUnary' || op.kind === 'AluBinary') && op.noWrap16) noWrapCount++;
+        }
+        const noWrapTag = noWrapCount > 0 ? `, ${noWrapCount} noWrap16` : '';
         lines.push(
-          `${indent}SelectIf(v${node.condVal} ${node.cond}, cyc=${node.thenCycles}/${node.elseCycles}${opsTag}) [${assignDesc}]`,
+          `${indent}SelectIf(v${node.condVal} ${node.cond}, cyc=${node.thenCycles}/${node.elseCycles}${opsTag}${noWrapTag}) [${assignDesc}]`,
         );
         break;
       }

@@ -50,6 +50,7 @@ import { promoteLoopScalars } from './structurer/loopScalarPromotion.js';
 import { markStaticHalts } from './structurer/staticHalt.js';
 import type { StructuredRegion } from './structurer/structuredIr.js';
 import { structureRegion, wrapGuardedRegion, type GuardSpec } from './structurer/structurer.js';
+import { elideDemandWraps } from './structurer/wrapElision.js';
 
 /** Options controlling trace continuation heuristics, runtime hints, and raw-IR capture. */
 export interface BuiltRegionOptions {
@@ -1421,9 +1422,12 @@ export function compileRegion(
     plan,
     optimizedIr,
     ...(baseline.rawIr ? { rawIr: baseline.rawIr } : {}),
-    structured: lowerBranchlessSelects(
-      promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
-      { scope: planOptions.branchlessSelectScope ?? 'all' },
+    structured: elideDemandWraps(
+      lowerBranchlessSelects(
+        promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
+        { scope: planOptions.branchlessSelectScope ?? 'all' },
+      ),
+      profile,
     ),
     guards,
   });

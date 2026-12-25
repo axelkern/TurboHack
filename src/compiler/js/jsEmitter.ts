@@ -17,6 +17,7 @@ import type {
   StructuredNode,
   StructuredRegion,
 } from '../structurer/structuredIr.js';
+import { collectFusedEqSubs, EMPTY_FUSED_EQ, type FusedEqSubs } from '../structurer/wrapElision.js';
 
 /** Return codes returned by compiled region functions to the JS dispatch loop. */
 export const BlockExitCode = {
@@ -500,6 +501,41 @@ export function emitJsRegion(
   const mmioRead = pluginsEnabled ? (options?.mmioRead ?? noopMmioRead) : undefined;
   const mmioWrite = pluginsEnabled ? (options?.mmioWrite ?? noopMmioWrite) : undefined;
   const stats = collectTreeAnalysis(structured.body, profile);
+
+  const fusedEq: FusedEqSubs = stats.hasDispatchLoop
+    ? EMPTY_FUSED_EQ
+    : collectFusedEqSubs(structured.body);
+  let fusedEqExprs: Map<
+    ValId,
+    {
+      readonly lhsExpr: string;
+      readonly lhsSimple: boolean;
+      readonly rhsExpr: string;
+      readonly rhsSimple: boolean;
+    }
+  > | null = null;
+  const formatCondForNode = (
+    node: Extract<StructuredNode, { kind: 'If' | 'ExitCond' | 'SelectIf' }>,
+  ): string => {
+    if (
+      fusedEqExprs !== null &&
+      fusedEq.fusedCondNodes.size > 0 &&
+      (node.cond === 'JEQ' || node.cond === 'JNE')
+    ) {
+      const fused = fusedEq.fusedCondNodes.get(node);
+      if (fused) {
+        const exprs = fusedEqExprs.get(node.condVal);
+        if (exprs) {
+          fusedEqExprs.delete(node.condVal);
+          const l = wrapArg(exprs.lhsExpr, exprs.lhsSimple);
+          const r = wrapArg(exprs.rhsExpr, exprs.rhsSimple);
+          return `${l} ${node.cond === 'JEQ' ? '===' : '!=='} ${r}`;
+        }
+      }
+    }
+    const condB = getBinding(node.condVal);
+    return formatCondExpr(condB.expr, condB.simple, node.cond);
+  };
 
   const inlineSingleBudget =
     !structured.hasLoop && stats.totalAddCycles === 1 && stats.opsBlockCount === 1 && !isStopMode;
@@ -1066,7 +1102,7 @@ export function emitJsRegion(
           if (op.op === 'Not') {
             expr = `~${s}`;
           } else if (op.op === 'Neg') {
-            expr = `(-${s} << 16) >> 16`;
+            expr = op.noWrap16 ? `(-${s}) | 0` : `(-${s} << 16) >> 16`;
           } else if (op.op === 'Inc') {
             expr = op.noWrap16 ? `(${s} + 1) | 0` : `((${s} + 1) << 16) >> 16`;
           } else {
@@ -1094,6 +1130,44 @@ export function emitJsRegion(
         case 'AluBinary': {
           const lhsB = getBinding(op.lhs);
           const rhsB = getBinding(op.rhs);
+          if (fusedEq.fusedSubOps.size > 0 && fusedEq.fusedSubOps.has(op)) {
+            let mutA = false;
+            let mutD = false;
+            let mutPromMask = 0;
+            for (let j = i + 1; j < node.ops.length; j++) {
+              const later = node.ops[j];
+              if (!later) continue;
+              if (later.kind === 'SetLocal') {
+                if (later.slot === LocalSlot.A) mutA = true;
+                else mutD = true;
+              } else if (later.kind === 'SetPromoted') {
+                mutPromMask |= 1 << later.slot;
+              }
+            }
+            const needsSnap = (b: ExprBinding): boolean =>
+              (mutA && b.usesA) ||
+              (mutD && b.usesD) ||
+              (mutPromMask !== 0 && ((b.promotedMask ?? 0) & mutPromMask) !== 0);
+            let lhsExpr = lhsB.expr;
+            let lhsSimple = lhsB.simple;
+            let rhsExpr = rhsB.expr;
+            let rhsSimple = rhsB.simple;
+            if (needsSnap(lhsB)) {
+              const tmp = `__eq${nextGuardTmp++}`;
+              lines.push(`${indent}const ${tmp} = ${lhsExpr};`);
+              lhsExpr = tmp;
+              lhsSimple = true;
+            }
+            if (needsSnap(rhsB)) {
+              const tmp = `__eq${nextGuardTmp++}`;
+              lines.push(`${indent}const ${tmp} = ${rhsExpr};`);
+              rhsExpr = tmp;
+              rhsSimple = true;
+            }
+            fusedEqExprs ??= new Map();
+            fusedEqExprs.set(op.dst, { lhsExpr, lhsSimple, rhsExpr, rhsSimple });
+            break;
+          }
           const l = wrapArg(lhsB.expr, lhsB.simple);
           const r = wrapArg(rhsB.expr, rhsB.simple);
           const rhsConst = constMap.get(op.rhs);
@@ -1121,7 +1195,7 @@ export function emitJsRegion(
             expr = `${l} | ${r}`;
           } else {
             const shiftExpr = rhsConst !== undefined ? String(rhsConst & 31) : `(${r} & 31)`;
-            expr = `((${l} << ${shiftExpr}) << 16) >> 16`;
+            expr = op.noWrap16 ? `${l} << ${shiftExpr}` : `((${l} << ${shiftExpr}) << 16) >> 16`;
           }
 
           const candidate: ExprBinding = {
@@ -1650,9 +1724,8 @@ export function emitJsRegion(
         break;
       }
       case 'If': {
-        const condB = getBinding(node.condVal);
         const elseBranch = node.elseBranch;
-        lines.push(`${indent}if (${formatCondExpr(condB.expr, condB.simple, node.cond)}) {`);
+        lines.push(`${indent}if (${formatCondForNode(node)}) {`);
         emitBranchedPair(
           () => {
             emitNode(node.thenBranch, `${indent}  `, null, inGuardFallback);
@@ -1761,7 +1834,7 @@ export function emitJsRegion(
                 if (op.op === 'Not') {
                   expr = `~${s}`;
                 } else if (op.op === 'Neg') {
-                  expr = `(-${s} << 16) >> 16`;
+                  expr = op.noWrap16 ? `(-${s}) | 0` : `(-${s} << 16) >> 16`;
                 } else if (op.op === 'Inc') {
                   expr = op.noWrap16 ? `(${s} + 1) | 0` : `((${s} + 1) << 16) >> 16`;
                 } else {
@@ -1799,7 +1872,9 @@ export function emitJsRegion(
                   expr = `${l} | ${r}`;
                 } else {
                   const shiftExpr = rhsConst !== undefined ? String(rhsConst & 31) : `(${r} & 31)`;
-                  expr = `((${l} << ${shiftExpr}) << 16) >> 16`;
+                  expr = op.noWrap16
+                    ? `${l} << ${shiftExpr}`
+                    : `((${l} << ${shiftExpr}) << 16) >> 16`;
                 }
                 emitValAssign(op.dst, expr, indent);
                 break;
@@ -1813,8 +1888,7 @@ export function emitJsRegion(
         emitPureOps(node.thenOps);
         emitPureOps(node.elseOps);
 
-        const condB = getBinding(node.condVal);
-        const condExpr = formatCondExpr(condB.expr, condB.simple, node.cond);
+        const condExpr = formatCondForNode(node);
         const diffCycles = node.thenCycles !== node.elseCycles;
         const selectCount = node.assigns.length + (diffCycles ? 1 : 0);
 
@@ -2014,9 +2088,8 @@ export function emitJsRegion(
         );
         break;
       case 'ExitCond': {
-        const condB = getBinding(node.condVal);
         emitPromotedFlushes(indent);
-        lines.push(`${indent}if (${formatCondExpr(condB.expr, condB.simple, node.cond)}) {`);
+        lines.push(`${indent}if (${formatCondForNode(node)}) {`);
         emitExit(node.trueTarget, node.coldExit, `${indent}  `, inGuardFallback, true);
         lines.push(`${indent}} else {`);
         emitExit(node.falseTarget, node.coldExit, `${indent}  `, inGuardFallback, true);
