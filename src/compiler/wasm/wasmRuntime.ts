@@ -688,6 +688,7 @@ export class WasmJitRuntime {
       isSharedMemory: this.isSharedMemory,
       useTailCalls: this.useTailCalls,
       enableDirectCalls: allowDirectCalls && this.enableDirectCalls,
+      ...(this.analysis ? { killsA: this.analysis.killsA, killsD: this.analysis.killsD } : {}),
     });
     const mod = new WebAssembly.Module(binary as BufferSource);
     const env: WebAssembly.ModuleImports = { mem: this.wasmMemory, tbl: cache.table };

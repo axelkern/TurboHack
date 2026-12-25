@@ -82,6 +82,9 @@ export interface WasmBatchOptions {
   readonly isSharedMemory: boolean;
   readonly useTailCalls: boolean;
   readonly enableDirectCalls?: boolean;
+  readonly enableStackForwarding?: boolean;
+  readonly killsA?: Uint8Array;
+  readonly killsD?: Uint8Array;
 }
 
 // Fixed parameter local indices matching Type 0: (pc, a, d, budget) -> (tagPc, a, d, remBudget).
@@ -210,18 +213,41 @@ export function emitWasmDispatchModule(isSharedMemory: boolean, useTailCalls: bo
   return encodeWasmModule([typeSec, importSec, funcSec, exportSec, codeSec]);
 }
 
-interface RegionScan {
+interface WasmTreeAnalysis {
+  readonly opUseCounts: Map<ValId, number>;
+  readonly externalUseCounts: Map<ValId, number>;
+  readonly crossBlockVals: Set<ValId>;
   readonly totalAddCycles: number;
   readonly singleAddCyclesCount: number;
   readonly opsBlockCount: number;
   readonly hasDispatchLoop: boolean;
 }
 
-function scanStructuredRegion(root: StructuredNode): RegionScan {
+function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile): WasmTreeAnalysis {
+  const isStopMode = profile.illegalAccessMode === IllegalAccessMode.STOP;
+  const opUseCounts = new Map<ValId, number>();
+  const externalUseCounts = new Map<ValId, number>();
+  const crossBlockVals = new Set<ValId>();
   let totalAddCycles = 0;
   let singleAddCyclesCount = 0;
   let opsBlockCount = 0;
   let hasDispatchLoop = false;
+  let lastOpsDefs = new Set<ValId>();
+
+  const bumpOp = (v: ValId): void => {
+    opUseCounts.set(v, (opUseCounts.get(v) ?? 0) + 1);
+  };
+  const bumpExt = (v: ValId): void => {
+    externalUseCounts.set(v, (externalUseCounts.get(v) ?? 0) + 1);
+    if (!lastOpsDefs.has(v)) {
+      crossBlockVals.add(v);
+    }
+  };
+  const bumpCold = (cold: ColdExitValues | undefined): void => {
+    if (!cold) return;
+    if (cold.exitA !== undefined && cold.exitA !== null) bumpExt(cold.exitA);
+    if (cold.exitD !== undefined && cold.exitD !== null) bumpExt(cold.exitD);
+  };
 
   const walk = (node: StructuredNode): void => {
     switch (node.kind) {
@@ -229,6 +255,212 @@ function scanStructuredRegion(root: StructuredNode): RegionScan {
         for (const child of node.nodes) walk(child);
         break;
       case 'Loop':
+        lastOpsDefs = new Set<ValId>();
+        walk(node.body);
+        lastOpsDefs = new Set<ValId>();
+        break;
+      case 'If':
+        bumpExt(node.condVal);
+        lastOpsDefs = new Set<ValId>();
+        walk(node.thenBranch);
+        if (node.elseBranch) {
+          lastOpsDefs = new Set<ValId>();
+          walk(node.elseBranch);
+        }
+        lastOpsDefs = new Set<ValId>();
+        break;
+      case 'Guard': {
+        const fastStats = collectWasmTreeAnalysis(node.fastBranch, profile);
+        const fallbackStats = collectWasmTreeAnalysis(node.fallbackBranch, profile);
+        for (const k of fastStats.crossBlockVals) crossBlockVals.add(k);
+        for (const k of fallbackStats.crossBlockVals) crossBlockVals.add(k);
+        lastOpsDefs = new Set<ValId>();
+        const allOpKeys = new Set<ValId>([
+          ...fastStats.opUseCounts.keys(),
+          ...fallbackStats.opUseCounts.keys(),
+        ]);
+        for (const k of allOpKeys) {
+          const maxCount = Math.max(
+            fastStats.opUseCounts.get(k) ?? 0,
+            fallbackStats.opUseCounts.get(k) ?? 0,
+          );
+          if (maxCount > 0) {
+            opUseCounts.set(k, (opUseCounts.get(k) ?? 0) + maxCount);
+          }
+        }
+        const allExtKeys = new Set<ValId>([
+          ...fastStats.externalUseCounts.keys(),
+          ...fallbackStats.externalUseCounts.keys(),
+        ]);
+        for (const k of allExtKeys) {
+          const maxCount = Math.max(
+            fastStats.externalUseCounts.get(k) ?? 0,
+            fallbackStats.externalUseCounts.get(k) ?? 0,
+          );
+          if (maxCount > 0) {
+            externalUseCounts.set(k, (externalUseCounts.get(k) ?? 0) + maxCount);
+          }
+        }
+        totalAddCycles += fastStats.totalAddCycles + fallbackStats.totalAddCycles;
+        opsBlockCount += fastStats.opsBlockCount + fallbackStats.opsBlockCount;
+        if (fastStats.hasDispatchLoop || fallbackStats.hasDispatchLoop) {
+          hasDispatchLoop = true;
+        }
+        break;
+      }
+      case 'DispatchLoop':
+        hasDispatchLoop = true;
+        for (const c of node.cases) {
+          lastOpsDefs = new Set<ValId>();
+          walk(c.body);
+        }
+        lastOpsDefs = new Set<ValId>();
+        break;
+      case 'Safepoint':
+        bumpCold(node.coldExit);
+        break;
+      case 'Exit':
+        if (node.target.kind === 'Indirect') bumpExt(node.target.targetVal);
+        bumpCold(node.coldExit);
+        break;
+      case 'ExitCond':
+        bumpExt(node.condVal);
+        if (node.trueTarget.kind === 'Indirect') bumpExt(node.trueTarget.targetVal);
+        if (node.falseTarget.kind === 'Indirect') bumpExt(node.falseTarget.targetVal);
+        bumpCold(node.coldExit);
+        break;
+      case 'SwitchPc':
+        bumpExt(node.targetVal);
+        for (const c of node.cases) {
+          lastOpsDefs = new Set<ValId>();
+          walk(c.branch);
+        }
+        lastOpsDefs = new Set<ValId>();
+        walk(node.fallbackBranch);
+        lastOpsDefs = new Set<ValId>();
+        break;
+      case 'Br':
+      case 'Break':
+      case 'SetDispatch':
+        break;
+      case 'Ops': {
+        opsBlockCount++;
+        const localDefs = new Set<ValId>();
+        const noteOpUse = (v: ValId): void => {
+          bumpOp(v);
+          if (!localDefs.has(v)) {
+            crossBlockVals.add(v);
+          }
+        };
+        for (const op of node.ops) {
+          switch (op.kind) {
+            case 'Const16':
+            case 'GetLocal':
+            case 'GetGuardBase':
+            case 'GetPromoted':
+              localDefs.add(op.dst);
+              break;
+            case 'AddCycles':
+              totalAddCycles++;
+              singleAddCyclesCount = op.count;
+              break;
+            case 'SetLocal':
+            case 'SetPromoted':
+              noteOpUse(op.val);
+              break;
+            case 'AluUnary':
+              noteOpUse(op.src);
+              localDefs.add(op.dst);
+              break;
+            case 'AluBinary':
+              noteOpUse(op.lhs);
+              noteOpUse(op.rhs);
+              localDefs.add(op.dst);
+              break;
+            case 'LoadRam': {
+              const guardSafe = op.pureRamGuardSafe === true || op.vramGuardSafe === true;
+              if (op.constAddr === null) {
+                noteOpUse(op.addr);
+              }
+              if (isStopMode && op.fault && !guardSafe) {
+                noteOpUse(op.fault.preA);
+                noteOpUse(op.fault.preD);
+              }
+              localDefs.add(op.dst);
+              break;
+            }
+            case 'StoreRam': {
+              const guardSafe = op.pureRamGuardSafe === true || op.vramGuardSafe === true;
+              if (op.constAddr === null) {
+                noteOpUse(op.addr);
+              }
+              noteOpUse(op.val);
+              if (isStopMode && op.fault && !guardSafe) {
+                noteOpUse(op.fault.preA);
+                noteOpUse(op.fault.preD);
+              }
+              break;
+            }
+            case 'IllegalOpcode':
+              if (isStopMode) {
+                noteOpUse(op.fault.preA);
+                noteOpUse(op.fault.preD);
+              }
+              localDefs.add(op.dst);
+              break;
+            case 'CheckJumpTarget':
+              if (
+                profile.illegalAccessMode !== IllegalAccessMode.IGNORE &&
+                !profile.allowHighBitJump &&
+                (op.constTarget === null || op.constTarget < 0)
+              ) {
+                if (op.constTarget === null) {
+                  noteOpUse(op.target);
+                }
+                if (op.condVal !== undefined) {
+                  noteOpUse(op.condVal);
+                }
+                if (isStopMode && op.fault) {
+                  noteOpUse(op.fault.preA);
+                  noteOpUse(op.fault.preD);
+                }
+              }
+              break;
+          }
+        }
+        lastOpsDefs = localDefs;
+        break;
+      }
+    }
+  };
+
+  walk(root);
+  return {
+    opUseCounts,
+    externalUseCounts,
+    crossBlockVals,
+    totalAddCycles,
+    singleAddCyclesCount,
+    opsBlockCount,
+    hasDispatchLoop,
+  };
+}
+
+function collectUsedGuardBases(root: StructuredNode): Set<number> {
+  const used = new Set<number>();
+  const walk = (node: StructuredNode): void => {
+    switch (node.kind) {
+      case 'Seq':
+        for (const child of node.nodes) walk(child);
+        break;
+      case 'Loop':
+        if (node.promotedSlots) {
+          for (const s of node.promotedSlots) {
+            if (s.kind === 'GuardedOffset') {
+              used.add(s.ramAddr);
+            }
+          }
+        }
         walk(node.body);
         break;
       case 'If':
@@ -244,30 +476,52 @@ function scanStructuredRegion(root: StructuredNode): RegionScan {
         walk(node.fallbackBranch);
         break;
       case 'DispatchLoop':
-        hasDispatchLoop = true;
         for (const c of node.cases) walk(c.body);
         break;
       case 'Ops':
-        opsBlockCount++;
         for (const op of node.ops) {
-          if (op.kind === 'AddCycles') {
-            totalAddCycles++;
-            singleAddCyclesCount = op.count;
+          if (op.kind === 'GetGuardBase') {
+            used.add(op.ramAddr);
           }
         }
         break;
-      case 'Br':
-      case 'Break':
-      case 'SetDispatch':
-      case 'Safepoint':
-      case 'Exit':
-      case 'ExitCond':
+      default:
         break;
     }
   };
-
   walk(root);
-  return { totalAddCycles, singleAddCyclesCount, opsBlockCount, hasDispatchLoop };
+  return used;
+}
+
+interface GuardPtrOrigin {
+  readonly ramAddr: number;
+  readonly offset: number;
+}
+
+interface GuardRangeBound {
+  readonly minInclusive: number;
+  readonly maxExclusive: number;
+}
+
+function tryComputeGuardPtrOffset(
+  baseVal: ValId,
+  delta: number,
+  ptrOrigins: ReadonlyMap<ValId, GuardPtrOrigin>,
+  rangeBounds: ReadonlyMap<number, GuardRangeBound>,
+  byteBaseLocals: ReadonlyMap<number, number>,
+): GuardPtrOrigin | null {
+  const orig = ptrOrigins.get(baseVal);
+  if (!orig) return null;
+  if (!byteBaseLocals.has(orig.ramAddr)) return null;
+  const bounds = rangeBounds.get(orig.ramAddr);
+  if (!bounds || bounds.maxExclusive <= bounds.minInclusive) return null;
+  const nextOff = orig.offset + delta;
+  if (RAM_OFFSET + nextOff * 2 < 0) return null;
+  // Prove no signed 16-bit wraparound across the entire guarded interval.
+  if (bounds.minInclusive + nextOff < 0 || bounds.maxExclusive - 1 + nextOff > 32767) {
+    return null;
+  }
+  return { ramAddr: orig.ramAddr, offset: nextOff };
 }
 
 interface ControlFrame {
@@ -281,6 +535,7 @@ interface PromotedLocalInfo {
   readonly written: boolean;
   readonly valLocal: number;
   readonly isConstAddr: boolean;
+  readonly useByteBase: boolean;
   readonly addrOrOffset: number;
   readonly addrLocal: number;
 }
@@ -296,6 +551,9 @@ function emitRegionBody(
   useTailCalls: boolean,
   importIndices: WasmBatchImportIndices,
   directTargetFuncIdx: ReadonlyMap<number, number> | null,
+  enableStackForwarding: boolean,
+  killsA?: Uint8Array,
+  killsD?: Uint8Array,
 ): Uint8Array {
   const { entryPc, structured, profile, emitOptions } = item;
   const isWarnMode = profile.illegalAccessMode === IllegalAccessMode.WARN;
@@ -303,7 +561,7 @@ function emitRegionBody(
   const pluginsEnabled = profile.pluginsEnabled;
   const profileIndirectExits = emitOptions?.profileIndirectExits === true;
   const reportGuardFallback = emitOptions?.reportGuardFallback !== false;
-  const scan = scanStructuredRegion(structured.body);
+  const scan = collectWasmTreeAnalysis(structured.body, profile);
   // Disable single-budget inlining in STOP mode so LOCAL_BUDGET stays exact at faulting ops.
   const inlineSingleBudget =
     !structured.hasLoop && scan.totalAddCycles === 1 && scan.opsBlockCount === 1 && !isStopMode;
@@ -318,6 +576,9 @@ function emitRegionBody(
   const valToLocal = new Map<ValId, number>();
   const guardRamLocals = new Map<number, number>();
   const guardBaseLocals = new Map<number, number>();
+  const guardByteBaseLocals = new Map<number, number>();
+  const guardRangeBounds = new Map<number, GuardRangeBound>();
+  const guardPtrOrigins = new Map<ValId, GuardPtrOrigin>();
   const promotedBySlot = new Map<number, PromotedLocalInfo>();
   const activeLoopDepths = new Map<string, number>();
   const activePromotedLoops: ActivePromotedLoop[] = [];
@@ -328,6 +589,7 @@ function emitRegionBody(
   let singleBudgetTemp = -1;
   let exitPcTemp = -1;
   let mmioTmpLocal = -1;
+  let stackedVal: ValId | null = null;
   const getMmioTmp = (): number => {
     if (mmioTmpLocal < 0) mmioTmpLocal = allocLocal();
     return mmioTmpLocal;
@@ -357,6 +619,10 @@ function emitRegionBody(
   };
 
   const emitPushVal = (v: ValId): void => {
+    if (stackedVal === v) {
+      stackedVal = null;
+      return;
+    }
     const c = constMap.get(v);
     if (c !== undefined) {
       code.i32Const(c);
@@ -458,6 +724,10 @@ function emitRegionBody(
           code.i32Const(0);
           code.localGet(s.valLocal);
           code.i32Store16(RAM_OFFSET + ((s.addrOrOffset & 0xffff) << 1));
+        } else if (s.useByteBase) {
+          code.localGet(s.addrLocal);
+          code.localGet(s.valLocal);
+          code.i32Store16(s.addrOrOffset);
         } else {
           code.localGet(s.addrLocal);
           code.i32Const(1);
@@ -534,6 +804,8 @@ function emitRegionBody(
     targetPcLocal: number,
     cold: ColdExitValues | undefined,
     budgetLocal: number,
+    elideA = false,
+    elideD = false,
   ): void => {
     if (targetPc !== null) {
       code.i32Const((tag << 16) | (targetPc & 0x7fff));
@@ -544,8 +816,16 @@ function emitRegionBody(
         code.op(WasmOp.I32_OR);
       }
     }
-    emitColdA(cold);
-    emitColdD(cold);
+    if (elideA) {
+      code.i32Const(0);
+    } else {
+      emitColdA(cold);
+    }
+    if (elideD) {
+      code.i32Const(0);
+    } else {
+      emitColdD(cold);
+    }
     code.localGet(budgetLocal);
     code.ret();
   };
@@ -590,6 +870,11 @@ function emitRegionBody(
         return;
       }
 
+      const canElideDeadRegs =
+        profile.illegalAccessMode === IllegalAccessMode.IGNORE && !nodeStaticHalt;
+      const elideA = canElideDeadRegs && (killsA?.[nextPc] ?? 0) === 1;
+      const elideD = canElideDeadRegs && (killsD?.[nextPc] ?? 0) === 1;
+
       code.localGet(budgetLocal);
       code.i32Const(0);
       code.op(WasmOp.I32_GT_S);
@@ -598,8 +883,16 @@ function emitRegionBody(
       if (useTailCalls) {
         const directFuncIdx = directTargetFuncIdx?.get(nextPc);
         code.i32Const(nextPc);
-        emitColdA(cold);
-        emitColdD(cold);
+        if (elideA) {
+          code.i32Const(0);
+        } else {
+          emitColdA(cold);
+        }
+        if (elideD) {
+          code.i32Const(0);
+        } else {
+          emitColdD(cold);
+        }
         code.localGet(budgetLocal);
         if (directFuncIdx !== undefined) {
           code.returnCall(directFuncIdx);
@@ -608,7 +901,7 @@ function emitRegionBody(
           code.returnCallIndirect(0, 0);
         }
       } else {
-        emitTaggedReturn(WasmExitTag.CHAIN, nextPc, -1, cold, budgetLocal);
+        emitTaggedReturn(WasmExitTag.CHAIN, nextPc, -1, cold, budgetLocal, elideA, elideD);
       }
       popFrame();
       code.end();
@@ -678,9 +971,305 @@ function emitRegionBody(
   ): void => {
     let pendingVramWrites = 0;
 
-    for (const op of node.ops) {
+    // Pre-scan guarded pointer arithmetic within straight-line blocks to fold
+    // LoadRam/StoreRam into `g_bytes + static offset` and elide dead address ops.
+    const skipDeadGuardAddrOps = new Set<ValId>();
+    const precomputedOrigins = new Map<ValId, GuardPtrOrigin>();
+    const foldedAddrOps = new Set<number>();
+    if (!inDispatchLoop && guardByteBaseLocals.size > 0) {
+      const scanConsts = new Map(constMap);
+      const scanPtrs = new Map(guardPtrOrigins);
+      for (let i = 0; i < node.ops.length; i++) {
+        const op = node.ops[i];
+        if (!op) continue;
+        switch (op.kind) {
+          case 'Const16':
+            scanPtrs.delete(op.dst);
+            scanConsts.set(op.dst, op.value | 0);
+            break;
+          case 'IllegalOpcode':
+            scanPtrs.delete(op.dst);
+            scanConsts.set(op.dst, 0);
+            break;
+          case 'GetGuardBase':
+            scanConsts.delete(op.dst);
+            if (guardByteBaseLocals.has(op.ramAddr)) {
+              const orig: GuardPtrOrigin = { ramAddr: op.ramAddr, offset: 0 };
+              scanPtrs.set(op.dst, orig);
+              precomputedOrigins.set(op.dst, orig);
+            } else {
+              scanPtrs.delete(op.dst);
+            }
+            break;
+          case 'GetLocal':
+          case 'GetPromoted':
+            scanConsts.delete(op.dst);
+            scanPtrs.delete(op.dst);
+            break;
+          case 'AluUnary': {
+            scanConsts.delete(op.dst);
+            scanPtrs.delete(op.dst);
+            if (op.op === 'Inc' || op.op === 'Dec') {
+              const orig = tryComputeGuardPtrOffset(
+                op.src,
+                op.op === 'Inc' ? 1 : -1,
+                scanPtrs,
+                guardRangeBounds,
+                guardByteBaseLocals,
+              );
+              if (orig) {
+                scanPtrs.set(op.dst, orig);
+                precomputedOrigins.set(op.dst, orig);
+              }
+            }
+            break;
+          }
+          case 'AluBinary': {
+            scanConsts.delete(op.dst);
+            scanPtrs.delete(op.dst);
+            let orig: GuardPtrOrigin | null = null;
+            if (op.op === 'Add') {
+              const rhsC = scanConsts.get(op.rhs);
+              const lhsC = scanConsts.get(op.lhs);
+              if (rhsC !== undefined) {
+                orig = tryComputeGuardPtrOffset(
+                  op.lhs,
+                  rhsC,
+                  scanPtrs,
+                  guardRangeBounds,
+                  guardByteBaseLocals,
+                );
+              } else if (lhsC !== undefined) {
+                orig = tryComputeGuardPtrOffset(
+                  op.rhs,
+                  lhsC,
+                  scanPtrs,
+                  guardRangeBounds,
+                  guardByteBaseLocals,
+                );
+              }
+            } else if (op.op === 'Sub') {
+              const rhsC = scanConsts.get(op.rhs);
+              if (rhsC !== undefined) {
+                orig = tryComputeGuardPtrOffset(
+                  op.lhs,
+                  -rhsC,
+                  scanPtrs,
+                  guardRangeBounds,
+                  guardByteBaseLocals,
+                );
+              }
+            }
+            if (orig) {
+              scanPtrs.set(op.dst, orig);
+              precomputedOrigins.set(op.dst, orig);
+            }
+            break;
+          }
+          case 'LoadRam':
+            scanConsts.delete(op.dst);
+            scanPtrs.delete(op.dst);
+            if (
+              op.constAddr === null &&
+              (op.pureRamGuardSafe || op.vramGuardSafe) &&
+              scanPtrs.has(op.addr)
+            ) {
+              foldedAddrOps.add(i);
+            }
+            break;
+          case 'StoreRam':
+            if (
+              op.constAddr === null &&
+              (op.pureRamGuardSafe || op.vramGuardSafe) &&
+              scanPtrs.has(op.addr)
+            ) {
+              foldedAddrOps.add(i);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+
+      if (foldedAddrOps.size > 0) {
+        const liveInBlock = new Set<ValId>();
+        for (const v of precomputedOrigins.keys()) {
+          if (scan.crossBlockVals.has(v) || (scan.externalUseCounts.get(v) ?? 0) > 0) {
+            liveInBlock.add(v);
+          }
+        }
+        for (let i = node.ops.length - 1; i >= 0; i--) {
+          const op = node.ops[i];
+          if (!op) continue;
+          switch (op.kind) {
+            case 'SetLocal':
+            case 'SetPromoted':
+              liveInBlock.add(op.val);
+              break;
+            case 'AluUnary':
+              if (precomputedOrigins.has(op.dst) && !liveInBlock.has(op.dst)) {
+                skipDeadGuardAddrOps.add(op.dst);
+              } else {
+                liveInBlock.add(op.src);
+              }
+              break;
+            case 'AluBinary':
+              if (precomputedOrigins.has(op.dst) && !liveInBlock.has(op.dst)) {
+                skipDeadGuardAddrOps.add(op.dst);
+              } else {
+                liveInBlock.add(op.lhs);
+                liveInBlock.add(op.rhs);
+              }
+              break;
+            case 'LoadRam': {
+              const guardSafe = op.pureRamGuardSafe === true || op.vramGuardSafe === true;
+              if (op.constAddr === null && !foldedAddrOps.has(i)) {
+                liveInBlock.add(op.addr);
+              }
+              if (isStopMode && op.fault && !guardSafe) {
+                liveInBlock.add(op.fault.preA);
+                liveInBlock.add(op.fault.preD);
+              }
+              break;
+            }
+            case 'StoreRam': {
+              const guardSafe = op.pureRamGuardSafe === true || op.vramGuardSafe === true;
+              if (op.constAddr === null && !foldedAddrOps.has(i)) {
+                liveInBlock.add(op.addr);
+              }
+              liveInBlock.add(op.val);
+              if (isStopMode && op.fault && !guardSafe) {
+                liveInBlock.add(op.fault.preA);
+                liveInBlock.add(op.fault.preD);
+              }
+              break;
+            }
+            case 'IllegalOpcode':
+              if (isStopMode) {
+                liveInBlock.add(op.fault.preA);
+                liveInBlock.add(op.fault.preD);
+              }
+              break;
+            case 'CheckJumpTarget':
+              if (
+                profile.illegalAccessMode !== IllegalAccessMode.IGNORE &&
+                !profile.allowHighBitJump &&
+                (op.constTarget === null || op.constTarget < 0)
+              ) {
+                if (op.constTarget === null) liveInBlock.add(op.target);
+                if (op.condVal !== undefined) liveInBlock.add(op.condVal);
+                if (isStopMode && op.fault) {
+                  liveInBlock.add(op.fault.preA);
+                  liveInBlock.add(op.fault.preD);
+                }
+              }
+              break;
+            default:
+              break;
+          }
+        }
+      }
+    }
+
+    const allowStackFwd = enableStackForwarding && !inDispatchLoop;
+    const isZeroEmissionOp = (idx: number): boolean => {
+      const cand = node.ops[idx];
+      if (!cand) return true;
+      switch (cand.kind) {
+        case 'Const16':
+        case 'GetGuardBase':
+          return true;
+        case 'GetLocal':
+          return cand.slot === LocalSlot.A ? !structured.writesA : !structured.writesD;
+        case 'GetPromoted':
+          return !(promotedBySlot.get(cand.slot)?.written ?? true);
+        case 'AddCycles':
+          return inlineSingleBudget;
+        case 'LoadRam':
+          return (
+            cand.constAddr !== null &&
+            cand.constAddr >= 0 &&
+            cand.constAddr <= HACK_KBD_ADDR &&
+            guardRamLocals.has(cand.constAddr)
+          );
+        case 'AluUnary':
+        case 'AluBinary':
+          return skipDeadGuardAddrOps.has(cand.dst);
+        default:
+          return false;
+      }
+    };
+    const canForwardToNextEmitting = (opIdx: number, dst: ValId): boolean => {
+      if (
+        !allowStackFwd ||
+        scan.crossBlockVals.has(dst) ||
+        (scan.externalUseCounts.get(dst) ?? 0) > 0 ||
+        (scan.opUseCounts.get(dst) ?? 0) !== 1
+      ) {
+        return false;
+      }
+      let nextIdx = opIdx + 1;
+      while (nextIdx < node.ops.length && isZeroEmissionOp(nextIdx)) {
+        nextIdx++;
+      }
+      const nextOp = node.ops[nextIdx];
+      if (!nextOp) return false;
+      switch (nextOp.kind) {
+        case 'SetLocal':
+        case 'SetPromoted':
+          return nextOp.val === dst;
+        case 'AluUnary':
+          return nextOp.op !== 'Neg' && nextOp.src === dst;
+        case 'AluBinary':
+          if (nextOp.lhs === dst) return true;
+          return (
+            nextOp.rhs === dst && (nextOp.op === 'Add' || nextOp.op === 'And' || nextOp.op === 'Or')
+          );
+        case 'LoadRam':
+          return (
+            nextOp.constAddr === null &&
+            nextOp.addr === dst &&
+            !foldedAddrOps.has(nextIdx) &&
+            (nextOp.pureRamGuardSafe === true ||
+              nextOp.vramGuardSafe === true ||
+              (profile.illegalAccessMode === IllegalAccessMode.IGNORE && !pluginsEnabled))
+          );
+        case 'StoreRam':
+          return (
+            nextOp.constAddr === null &&
+            nextOp.addr === dst &&
+            !foldedAddrOps.has(nextIdx) &&
+            (nextOp.pureRamGuardSafe === true ||
+              nextOp.vramGuardSafe === true ||
+              (profile.illegalAccessMode === IllegalAccessMode.IGNORE &&
+                !pluginsEnabled &&
+                !profile.countVramWrites))
+          );
+        default:
+          return false;
+      }
+    };
+    const finishProducedVal = (dst: ValId, opIdx: number): void => {
+      if (canForwardToNextEmitting(opIdx, dst)) {
+        if (stackedVal !== null) {
+          throw new Error(
+            `Internal WASM compiler error: overlapping stackedVal v${stackedVal} and v${dst}`,
+          );
+        }
+        constMap.delete(dst);
+        valToLocal.delete(dst);
+        stackedVal = dst;
+        return;
+      }
+      code.localSet(getOrAllocValLocal(dst));
+    };
+
+    for (let opIdx = 0; opIdx < node.ops.length; opIdx++) {
+      const op = node.ops[opIdx];
+      if (!op) continue;
       switch (op.kind) {
         case 'Const16':
+          guardPtrOrigins.delete(op.dst);
           if (inDispatchLoop) {
             const dstLocal = getOrAllocValLocal(op.dst);
             code.i32Const(op.value | 0);
@@ -691,6 +1280,7 @@ function emitRegionBody(
           }
           break;
         case 'IllegalOpcode':
+          guardPtrOrigins.delete(op.dst);
           if (isStopMode) {
             emitFaultReturn(
               ErrorCode.ILLEGAL_OPCODE,
@@ -775,15 +1365,15 @@ function emitRegionBody(
           break;
         }
         case 'GetLocal': {
+          guardPtrOrigins.delete(op.dst);
           const srcLocal = op.slot === LocalSlot.A ? LOCAL_A : LOCAL_D;
           const isReadOnly = op.slot === LocalSlot.A ? !structured.writesA : !structured.writesD;
           if (isReadOnly) {
             constMap.delete(op.dst);
             valToLocal.set(op.dst, srcLocal);
           } else {
-            const dstLocal = getOrAllocValLocal(op.dst);
             code.localGet(srcLocal);
-            code.localSet(dstLocal);
+            finishProducedVal(op.dst, opIdx);
           }
           break;
         }
@@ -794,9 +1384,15 @@ function emitRegionBody(
           }
           constMap.delete(op.dst);
           valToLocal.set(op.dst, gLocal);
+          if (!inDispatchLoop && guardByteBaseLocals.has(op.ramAddr)) {
+            guardPtrOrigins.set(op.dst, { ramAddr: op.ramAddr, offset: 0 });
+          } else {
+            guardPtrOrigins.delete(op.dst);
+          }
           break;
         }
         case 'GetPromoted': {
+          guardPtrOrigins.delete(op.dst);
           const info = promotedBySlot.get(op.slot);
           if (!info) {
             throw new Error(`Internal WASM compiler error: unbound promoted slot ${op.slot}`);
@@ -805,9 +1401,8 @@ function emitRegionBody(
             constMap.delete(op.dst);
             valToLocal.set(op.dst, info.valLocal);
           } else {
-            const dstLocal = getOrAllocValLocal(op.dst);
             code.localGet(info.valLocal);
-            code.localSet(dstLocal);
+            finishProducedVal(op.dst, opIdx);
           }
           break;
         }
@@ -836,7 +1431,16 @@ function emitRegionBody(
           break;
         }
         case 'AluUnary': {
-          const dstLocal = getOrAllocValLocal(op.dst);
+          const preOrig = precomputedOrigins.get(op.dst);
+          if (preOrig) {
+            guardPtrOrigins.set(op.dst, preOrig);
+          } else {
+            guardPtrOrigins.delete(op.dst);
+          }
+          if (skipDeadGuardAddrOps.has(op.dst)) {
+            constMap.delete(op.dst);
+            break;
+          }
           if (op.op === 'Not') {
             emitPushVal(op.src);
             code.i32Const(-1);
@@ -857,13 +1461,31 @@ function emitRegionBody(
             code.op(WasmOp.I32_SUB);
             if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
           }
-          code.localSet(dstLocal);
+          finishProducedVal(op.dst, opIdx);
           break;
         }
         case 'AluBinary': {
-          const dstLocal = getOrAllocValLocal(op.dst);
-          emitPushVal(op.lhs);
-          emitPushVal(op.rhs);
+          const preOrig = precomputedOrigins.get(op.dst);
+          if (preOrig) {
+            guardPtrOrigins.set(op.dst, preOrig);
+          } else {
+            guardPtrOrigins.delete(op.dst);
+          }
+          if (skipDeadGuardAddrOps.has(op.dst)) {
+            constMap.delete(op.dst);
+            break;
+          }
+          if (
+            stackedVal !== null &&
+            op.rhs === stackedVal &&
+            (op.op === 'Add' || op.op === 'And' || op.op === 'Or')
+          ) {
+            emitPushVal(op.rhs);
+            emitPushVal(op.lhs);
+          } else {
+            emitPushVal(op.lhs);
+            emitPushVal(op.rhs);
+          }
           if (op.op === 'Add') {
             code.op(WasmOp.I32_ADD);
             if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
@@ -878,10 +1500,11 @@ function emitRegionBody(
             code.op(WasmOp.I32_SHL);
             code.op(WasmOp.I32_EXTEND16_S);
           }
-          code.localSet(dstLocal);
+          finishProducedVal(op.dst, opIdx);
           break;
         }
         case 'LoadRam': {
+          guardPtrOrigins.delete(op.dst);
           const c = op.constAddr;
           if (c !== null && c >= 0 && c <= HACK_KBD_ADDR) {
             const gLocal = guardRamLocals.get(c);
@@ -890,9 +1513,8 @@ function emitRegionBody(
               valToLocal.set(op.dst, gLocal);
               break;
             }
-            const dstLocal = getOrAllocValLocal(op.dst);
             emitRamLoadConst(c);
-            code.localSet(dstLocal);
+            finishProducedVal(op.dst, opIdx);
           } else if (c !== null) {
             const dstLocal = getOrAllocValLocal(op.dst);
             if (pluginsEnabled && c > HACK_KBD_ADDR) {
@@ -951,11 +1573,18 @@ function emitRegionBody(
               code.localSet(dstLocal);
             }
           } else {
-            const dstLocal = getOrAllocValLocal(op.dst);
             if (op.pureRamGuardSafe || op.vramGuardSafe) {
-              emitRamLoadDyn(op.addr, true);
-              code.localSet(dstLocal);
+              const orig = !inDispatchLoop ? guardPtrOrigins.get(op.addr) : undefined;
+              const gByteLocal = orig ? guardByteBaseLocals.get(orig.ramAddr) : undefined;
+              if (orig && gByteLocal !== undefined) {
+                code.localGet(gByteLocal);
+                code.i32Load16S(RAM_OFFSET + orig.offset * 2);
+              } else {
+                emitRamLoadDyn(op.addr, true);
+              }
+              finishProducedVal(op.dst, opIdx);
             } else if (pluginsEnabled) {
+              const dstLocal = getOrAllocValLocal(op.dst);
               emitPushVal(op.addr);
               code.i32Const(HACK_KBD_ADDR);
               code.op(WasmOp.I32_GT_U);
@@ -998,8 +1627,9 @@ function emitRegionBody(
               code.end();
             } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
               emitRamLoadDyn(op.addr, false);
-              code.localSet(dstLocal);
+              finishProducedVal(op.dst, opIdx);
             } else if (isWarnMode) {
+              const dstLocal = getOrAllocValLocal(op.dst);
               emitPushVal(op.addr);
               code.i32Const(HACK_KBD_ADDR);
               code.op(WasmOp.I32_GT_U);
@@ -1013,6 +1643,7 @@ function emitRegionBody(
               emitRamLoadDyn(op.addr, false);
               code.localSet(dstLocal);
             } else {
+              const dstLocal = getOrAllocValLocal(op.dst);
               emitPushVal(op.addr);
               code.i32Const(HACK_KBD_ADDR);
               code.op(WasmOp.I32_GT_U);
@@ -1138,17 +1769,33 @@ function emitRegionBody(
               pendingVramWrites = 0;
             }
           } else if (op.pureRamGuardSafe) {
-            emitPushVal(op.addr);
-            code.i32Const(1);
-            code.op(WasmOp.I32_SHL);
-            emitPushVal(op.val);
-            code.i32Store16(RAM_OFFSET);
+            const orig = !inDispatchLoop ? guardPtrOrigins.get(op.addr) : undefined;
+            const gByteLocal = orig ? guardByteBaseLocals.get(orig.ramAddr) : undefined;
+            if (orig && gByteLocal !== undefined) {
+              code.localGet(gByteLocal);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET + orig.offset * 2);
+            } else {
+              emitPushVal(op.addr);
+              code.i32Const(1);
+              code.op(WasmOp.I32_SHL);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET);
+            }
           } else if (op.vramGuardSafe) {
-            emitPushVal(op.addr);
-            code.i32Const(1);
-            code.op(WasmOp.I32_SHL);
-            emitPushVal(op.val);
-            code.i32Store16(RAM_OFFSET);
+            const orig = !inDispatchLoop ? guardPtrOrigins.get(op.addr) : undefined;
+            const gByteLocal = orig ? guardByteBaseLocals.get(orig.ramAddr) : undefined;
+            if (orig && gByteLocal !== undefined) {
+              code.localGet(gByteLocal);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET + orig.offset * 2);
+            } else {
+              emitPushVal(op.addr);
+              code.i32Const(1);
+              code.op(WasmOp.I32_SHL);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET);
+            }
             if (profile.countVramWrites) {
               pendingVramWrites++;
             }
@@ -1284,6 +1931,10 @@ function emitRegionBody(
       }
     }
 
+    if (stackedVal !== null) {
+      throw new Error(`Internal WASM compiler error: unconsumed stackedVal v${stackedVal}`);
+    }
+
     if (pendingVramWrites > 0) {
       emitVramCounterAdd(pendingVramWrites);
     }
@@ -1307,6 +1958,9 @@ function emitRegionBody(
       case 'Loop': {
         const savedConst = new Map(constMap);
         const savedGuardBase = new Map(guardBaseLocals);
+        const savedGuardByteBase = new Map(guardByteBaseLocals);
+        const savedGuardBounds = new Map(guardRangeBounds);
+        const savedGuardPtrs = new Map(guardPtrOrigins);
         const loopDepth = ++currentLoopDepth;
         activeLoopDepths.set(node.label, loopDepth);
         const loopSlots: PromotedLocalInfo[] = [];
@@ -1315,6 +1969,7 @@ function emitRegionBody(
           for (const s of node.promotedSlots) {
             const valLocal = allocLocal();
             let isConstAddr = true;
+            let useByteBase = false;
             let addrOrOffset = s.ramAddr & 0xffff;
             let addrLocal = -1;
 
@@ -1323,33 +1978,45 @@ function emitRegionBody(
               code.localSet(valLocal);
             } else {
               isConstAddr = false;
-              const gLocal = guardBaseLocals.get(s.ramAddr);
-              if (gLocal === undefined) {
-                throw new Error(
-                  `Internal WASM compiler error: unbound guard base RAM[${s.ramAddr}]`,
-                );
-              }
-              addrOrOffset = s.offset;
-              if (s.offset === 0) {
-                addrLocal = gLocal;
+              const gByteLocal = guardByteBaseLocals.get(s.ramAddr);
+              const foldedOffset = RAM_OFFSET + s.offset * 2;
+              if (gByteLocal !== undefined && foldedOffset >= 0) {
+                useByteBase = true;
+                addrLocal = gByteLocal;
+                addrOrOffset = foldedOffset;
+                code.localGet(gByteLocal);
+                code.i32Load16S(foldedOffset);
+                code.localSet(valLocal);
               } else {
-                addrLocal = allocLocal();
-                code.localGet(gLocal);
-                code.i32Const(s.offset);
-                code.op(WasmOp.I32_ADD);
-                code.localSet(addrLocal);
+                const gLocal = guardBaseLocals.get(s.ramAddr);
+                if (gLocal === undefined) {
+                  throw new Error(
+                    `Internal WASM compiler error: unbound guard base RAM[${s.ramAddr}]`,
+                  );
+                }
+                addrOrOffset = s.offset;
+                if (s.offset === 0) {
+                  addrLocal = gLocal;
+                } else {
+                  addrLocal = allocLocal();
+                  code.localGet(gLocal);
+                  code.i32Const(s.offset);
+                  code.op(WasmOp.I32_ADD);
+                  code.localSet(addrLocal);
+                }
+                code.localGet(addrLocal);
+                code.i32Const(1);
+                code.op(WasmOp.I32_SHL);
+                code.i32Load16S(RAM_OFFSET);
+                code.localSet(valLocal);
               }
-              code.localGet(addrLocal);
-              code.i32Const(1);
-              code.op(WasmOp.I32_SHL);
-              code.i32Load16S(RAM_OFFSET);
-              code.localSet(valLocal);
             }
             const info: PromotedLocalInfo = {
               slot: s.slot,
               written: s.written,
               valLocal,
               isConstAddr,
+              useByteBase,
               addrOrOffset,
               addrLocal,
             };
@@ -1385,6 +2052,12 @@ function emitRegionBody(
         for (const [k, v] of savedConst) constMap.set(k, v);
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         guardRamLocals.clear();
         break;
       }
@@ -1392,6 +2065,9 @@ function emitRegionBody(
         const savedConst = new Map(constMap);
         const savedGuardRam = new Map(guardRamLocals);
         const savedGuardBase = new Map(guardBaseLocals);
+        const savedGuardByteBase = new Map(guardByteBaseLocals);
+        const savedGuardBounds = new Map(guardRangeBounds);
+        const savedGuardPtrs = new Map(guardPtrOrigins);
         emitCond(node.condVal, node.cond);
         code.ifVoid();
         pushFrame({ kind: 'if' });
@@ -1403,6 +2079,12 @@ function emitRegionBody(
           for (const [k, v] of savedGuardRam) guardRamLocals.set(k, v);
           guardBaseLocals.clear();
           for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+          guardByteBaseLocals.clear();
+          for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+          guardRangeBounds.clear();
+          for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+          guardPtrOrigins.clear();
+          for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
           code.elseOp();
           emitNode(node.elseBranch, inGuardFallback, false, inDispatchLoop);
         }
@@ -1413,6 +2095,12 @@ function emitRegionBody(
         guardRamLocals.clear();
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         break;
       }
       case 'Guard': {
@@ -1420,14 +2108,32 @@ function emitRegionBody(
         const savedValToLocal = new Map(valToLocal);
         const savedGuardRam = new Map(guardRamLocals);
         const savedGuardBase = new Map(guardBaseLocals);
+        const savedGuardByteBase = new Map(guardByteBaseLocals);
+        const savedGuardBounds = new Map(guardRangeBounds);
+        const savedGuardPtrs = new Map(guardPtrOrigins);
         const rangeLocals = new Map<number, number>();
+        const newBounds = new Map<number, GuardRangeBound>();
 
         for (const chk of node.checks) {
-          if (chk.kind === 'Range' && !rangeLocals.has(chk.ramAddr)) {
-            const gLocal = allocLocal();
-            emitRamLoadConst(chk.ramAddr);
-            code.localSet(gLocal);
-            rangeLocals.set(chk.ramAddr, gLocal);
+          if (chk.kind === 'Range') {
+            if (!rangeLocals.has(chk.ramAddr)) {
+              const gLocal = allocLocal();
+              emitRamLoadConst(chk.ramAddr);
+              code.localSet(gLocal);
+              rangeLocals.set(chk.ramAddr, gLocal);
+            }
+            const prevBound = newBounds.get(chk.ramAddr) ?? guardRangeBounds.get(chk.ramAddr);
+            if (prevBound) {
+              newBounds.set(chk.ramAddr, {
+                minInclusive: Math.max(prevBound.minInclusive, chk.minInclusive),
+                maxExclusive: Math.min(prevBound.maxExclusive, chk.maxExclusive),
+              });
+            } else {
+              newBounds.set(chk.ramAddr, {
+                minInclusive: chk.minInclusive,
+                maxExclusive: chk.maxExclusive,
+              });
+            }
           }
         }
 
@@ -1478,17 +2184,34 @@ function emitRegionBody(
           pushed++;
         }
 
+        const usedGuardBases = collectUsedGuardBases(node.fastBranch);
+        const activateFastGuardScopes = (): void => {
+          for (const [ramAddr, b] of newBounds) {
+            guardRangeBounds.set(ramAddr, b);
+          }
+          for (const [ramAddr, gLocal] of rangeLocals) {
+            guardRamLocals.set(ramAddr & 0xffff, gLocal);
+            guardBaseLocals.set(ramAddr, gLocal);
+            if (usedGuardBases.has(ramAddr) && !guardByteBaseLocals.has(ramAddr)) {
+              const gByteLocal = allocLocal();
+              code.localGet(gLocal);
+              code.i32Const(1);
+              code.op(WasmOp.I32_SHL);
+              code.localSet(gByteLocal);
+              guardByteBaseLocals.set(ramAddr, gByteLocal);
+            }
+          }
+        };
+
         if (pushed === 0) {
+          activateFastGuardScopes();
           emitNode(node.fastBranch, false);
           break;
         }
 
         code.ifVoid();
         pushFrame({ kind: 'if' });
-        for (const [ramAddr, gLocal] of rangeLocals) {
-          guardRamLocals.set(ramAddr & 0xffff, gLocal);
-          guardBaseLocals.set(ramAddr, gLocal);
-        }
+        activateFastGuardScopes();
         emitNode(node.fastBranch, false, false, inDispatchLoop);
 
         constMap.clear();
@@ -1499,6 +2222,12 @@ function emitRegionBody(
         for (const [k, v] of savedGuardRam) guardRamLocals.set(k, v);
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         code.elseOp();
         emitNode(node.fallbackBranch, true, false, inDispatchLoop);
         popFrame();
@@ -1511,12 +2240,21 @@ function emitRegionBody(
         guardRamLocals.clear();
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         break;
       }
       case 'SwitchPc': {
         const savedConst = new Map(constMap);
         const savedGuardRam = new Map(guardRamLocals);
         const savedGuardBase = new Map(guardBaseLocals);
+        const savedGuardByteBase = new Map(guardByteBaseLocals);
+        const savedGuardBounds = new Map(guardRangeBounds);
+        const savedGuardPtrs = new Map(guardPtrOrigins);
         const tLocal = allocLocal();
         emitPushVal(node.targetVal);
         code.i32Const(0x7fff);
@@ -1530,6 +2268,12 @@ function emitRegionBody(
           for (const [k, v] of savedGuardRam) guardRamLocals.set(k, v);
           guardBaseLocals.clear();
           for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+          guardByteBaseLocals.clear();
+          for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+          guardRangeBounds.clear();
+          for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+          guardPtrOrigins.clear();
+          for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
           code.localGet(tLocal);
           code.i32Const(c.targetPc & 0x7fff);
           code.op(WasmOp.I32_EQ);
@@ -1544,6 +2288,12 @@ function emitRegionBody(
         for (const [k, v] of savedGuardRam) guardRamLocals.set(k, v);
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         emitNode(node.fallbackBranch, true, false, inDispatchLoop);
         node.cases.forEach(() => {
           popFrame();
@@ -1554,6 +2304,12 @@ function emitRegionBody(
         guardRamLocals.clear();
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         break;
       }
       case 'Br':
@@ -1621,6 +2377,9 @@ function emitRegionBody(
       case 'DispatchLoop': {
         const savedConst = new Map(constMap);
         const savedGuardBase = new Map(guardBaseLocals);
+        const savedGuardByteBase = new Map(guardByteBaseLocals);
+        const savedGuardBounds = new Map(guardRangeBounds);
+        const savedGuardPtrs = new Map(guardPtrOrigins);
         const caseCount = node.cases.length;
         if (caseCount === 0) {
           emitTaggedReturn(
@@ -1719,6 +2478,12 @@ function emitRegionBody(
             guardRamLocals.clear();
             guardBaseLocals.clear();
             for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+            guardByteBaseLocals.clear();
+            for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+            guardRangeBounds.clear();
+            for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+            guardPtrOrigins.clear();
+            for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
             emitNode(c.body, inGuardFallback, false, true);
           }
           code.br(findContinueDepth(node.label));
@@ -1743,6 +2508,12 @@ function emitRegionBody(
         for (const [k, v] of savedConst) constMap.set(k, v);
         guardBaseLocals.clear();
         for (const [k, v] of savedGuardBase) guardBaseLocals.set(k, v);
+        guardByteBaseLocals.clear();
+        for (const [k, v] of savedGuardByteBase) guardByteBaseLocals.set(k, v);
+        guardRangeBounds.clear();
+        for (const [k, v] of savedGuardBounds) guardRangeBounds.set(k, v);
+        guardPtrOrigins.clear();
+        for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         guardRamLocals.clear();
         break;
       }
@@ -1831,9 +2602,20 @@ export function emitWasmRegionBatch(
     }
   }
 
+  const enableStackForwarding = options.enableStackForwarding !== false;
   const bodies: Uint8Array[] = [];
   for (const item of items) {
-    bodies.push(emitRegionBody(item, options.useTailCalls, importIndices, directTargetFuncIdx));
+    bodies.push(
+      emitRegionBody(
+        item,
+        options.useTailCalls,
+        importIndices,
+        directTargetFuncIdx,
+        enableStackForwarding,
+        options.killsA,
+        options.killsD,
+      ),
+    );
   }
 
   const typeSec = encodeSection(WasmSectionId.TYPE, encodeVec(types));

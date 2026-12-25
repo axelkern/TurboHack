@@ -405,6 +405,8 @@ export function inspectRegion(
   const wasmBytes = emitWasmRegionBatch([{ entryPc: pc, structured, profile }], {
     isSharedMemory: profile.isShared,
     useTailCalls,
+    killsA: analysis.killsA,
+    killsD: analysis.killsD,
   });
   const watSource = disassembleWasmToWat(wasmBytes, {
     includeComments: options?.includeComments,
@@ -487,6 +489,8 @@ export function exportRegionsBundleWat(
     readonly includeComments?: boolean;
     readonly labelByPc?: ReadonlyMap<number, string>;
     readonly useTailCalls?: boolean;
+    readonly killsA?: Uint8Array;
+    readonly killsD?: Uint8Array;
   },
 ): string {
   const modeName = profileModeName(profile);
@@ -512,6 +516,8 @@ export function exportRegionsBundleWat(
     isSharedMemory: profile.isShared,
     useTailCalls,
     enableDirectCalls: true,
+    ...(options?.killsA ? { killsA: options.killsA } : {}),
+    ...(options?.killsD ? { killsD: options.killsD } : {}),
   });
   headerLines.push(`;; Binary size: ${bytes.length} bytes`, '');
   headerLines.push(

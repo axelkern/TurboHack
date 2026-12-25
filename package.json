@@ -1,6 +1,6 @@
 {
   "name": "turbohack",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "High-performance recompiling Nand2Tetris Hack emulator for the web",
   "type": "module",
   "private": true,

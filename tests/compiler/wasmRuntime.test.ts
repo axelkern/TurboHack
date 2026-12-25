@@ -6,7 +6,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { emitWasmRegionBatch } from '../../src/compiler/wasm/wasmEmitter.js';
+import {
+  emitWasmMissStubModule,
+  emitWasmRegionBatch,
+} from '../../src/compiler/wasm/wasmEmitter.js';
 import {
   detectWasmCapabilities,
   WasmOp,
@@ -1375,5 +1378,142 @@ describe('WasmJitRuntime', () => {
     const indirectCpu = run(true);
     assertMatches(refCpu, directCpu, 'stale-refresh direct vs interp');
     assertMatches(refCpu, indirectCpu, 'stale-refresh indirect vs interp');
+  });
+
+  it('preserves exact state across killsA/D cold exits, negative-offset guarded stack loops, and stack forwarding', () => {
+    // Exercises killsA/killsD on both hot tail-call and cold budget=1 exits, plus a
+    // promoted GuardedOffset loop over RAM[SP-1] / RAM[SP-2] and single-use ALU chains.
+    const rom = assembleHackAsm(
+      `
+      @258
+      D=A
+      @SP
+      M=D
+      @3
+      D=A
+      @256
+      M=D
+      @5
+      D=A
+      @257
+      M=D
+      @10
+      D=A
+      @R1
+      M=D
+      @R1
+      D=M
+      @999
+      A=A+1
+      @BODY
+      0;JMP
+      (BODY)
+      @77
+      D=A
+      @R2
+      M=D
+      (LOOP)
+      @SP
+      A=M-1
+      D=M
+      A=A-1
+      M=D+M
+      @R1
+      MD=M-1
+      @LOOP
+      D;JGT
+      (END)
+      @END
+      0;JMP
+      `,
+      'wasm-emitter-opts',
+    );
+
+    const refAlloc = createSharedMemory(false);
+    const refViews = attachMemoryViews(refAlloc.buffer, false);
+    const refCpu = new HackInterpreter(refViews);
+    refCpu.loadRom(rom.instructions);
+    refCpu.runCycles(500, false);
+
+    // Full WASM runtime (uses killsA/D, hoisted g<<1 offset folding, and stack forwarding).
+    const wasmAlloc = createSharedMemory(false);
+    if (!wasmAlloc.wasmMemory) {
+      throw new Error('Expected WebAssembly.Memory allocation');
+    }
+    const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+    const wasmCpu = new HackInterpreter(wasmViews);
+    wasmCpu.loadRom(rom.instructions);
+    const wasm = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
+    wasm.onRomLoaded(rom.instructions.length);
+    wasm.runCycles(500, true);
+    assertMatches(refCpu, wasmCpu, 'wasm opts full exact');
+
+    // Step through exact small budgets (1..60) to hit cold killsA/D return paths directly.
+    for (const stepBudget of [1, 5, 13, 25, 37]) {
+      const sRefAlloc = createSharedMemory(false);
+      const sRefViews = attachMemoryViews(sRefAlloc.buffer, false);
+      const sRefCpu = new HackInterpreter(sRefViews);
+      sRefCpu.loadRom(rom.instructions);
+
+      const sWasmAlloc = createSharedMemory(false);
+      if (!sWasmAlloc.wasmMemory) {
+        throw new Error('Expected WebAssembly.Memory allocation');
+      }
+      const sWasmViews = attachMemoryViews(sWasmAlloc.buffer, false);
+      const sWasmCpu = new HackInterpreter(sWasmViews);
+      sWasmCpu.loadRom(rom.instructions);
+      const sWasm = new WasmJitRuntime(sWasmViews, sWasmCpu, sWasmAlloc.wasmMemory);
+      sWasm.onRomLoaded(rom.instructions.length);
+
+      let ran = 0;
+      while (ran < 200) {
+        const chunk = Math.min(stepBudget, 200 - ran);
+        sRefCpu.runCycles(chunk, false);
+        sWasm.runCycles(chunk, true);
+        ran += chunk;
+        assertMatches(sRefCpu, sWasmCpu, `cold stepBudget=${stepBudget} ran=${ran}`);
+      }
+    }
+
+    // Explicit enableStackForwarding=false vs true direct batch parity.
+    const analysis = analyzeRom(rom.instructions, rom.instructions.length);
+    const prof = makeCompileProfile(IllegalAccessMode.IGNORE, false, false, false);
+    const reg = compileRegion(rom.instructions, rom.instructions.length, analysis, 0, prof);
+    const runBatch = (
+      fwd: boolean,
+    ): { tagPc: number; a: number; d: number; rem: number; r2: number } => {
+      const alloc = createSharedMemory(false);
+      const mem = alloc.wasmMemory;
+      if (!mem) {
+        throw new Error('Expected WebAssembly.Memory allocation');
+      }
+      const views = attachMemoryViews(alloc.buffer, false);
+      const table = new WebAssembly.Table({ initial: 32768, element: 'anyfunc' });
+      const missInst = new WebAssembly.Instance(
+        new WebAssembly.Module(emitWasmMissStubModule() as BufferSource),
+      );
+      const missFn = missInst.exports.m;
+      if (typeof missFn !== 'function') {
+        throw new Error('Expected miss stub export function');
+      }
+      for (let i = 0; i < 32768; i++) table.set(i, missFn);
+      const bytes = emitWasmRegionBatch(
+        [{ entryPc: 0, structured: reg.structured, profile: prof }],
+        {
+          isSharedMemory: false,
+          useTailCalls: detectWasmCapabilities().tailCall,
+          enableStackForwarding: fwd,
+          killsA: analysis.killsA,
+          killsD: analysis.killsD,
+        },
+      );
+      new WebAssembly.Instance(new WebAssembly.Module(bytes as BufferSource), {
+        env: { mem, tbl: table },
+      });
+      const fn = table.get(0) as (pc: number, a: number, d: number, b: number) => number[];
+      const [tagPc = 0, a = 0, d = 0, rem = 0] = fn(0, 0, 0, 400);
+      return { tagPc, a, d, rem, r2: views.ram[2] ?? 0 };
+    };
+    expect(runBatch(true)).toEqual(runBatch(false));
   });
 });
