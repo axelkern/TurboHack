@@ -1961,6 +1961,7 @@ export class TurboHackApp {
     this.lastPeakForRomHz = 0;
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
+    this.statsPanel?.clearFreqUnits();
     this.statsPanel?.render();
     await this.host?.loadRom(rom.instructions, autoStart);
     this.jitInspector?.onRomLoaded(rom);
@@ -1973,6 +1974,9 @@ export class TurboHackApp {
   }
 
   private handleSnapshot(snap: CpuSnapshot): void {
+    if (this.statsCollector.isStaleEpoch(snap.statsEpoch)) {
+      return;
+    }
     this.isRunning =
       snap.actualRunState === ActualRunState.RUNNING ||
       snap.actualRunState === ActualRunState.SLEEPING_THROTTLED ||

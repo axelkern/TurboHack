@@ -416,6 +416,7 @@ export class StatsCollector {
     this.resetOpenBucket();
     this.clearLocalParked();
     this.hasStarted = false;
+    this.runState = ActualRunState.PAUSED;
     this.lastActualMode = null;
     this.awaitingNewEpoch = this.hasBaseline;
     this.awaitedOldEpoch = this.lastStatsEpoch;
@@ -486,26 +487,20 @@ export class StatsCollector {
     };
   }
 
+  /** Returns `true` when `statsEpoch` belongs to a superseded ROM/reset epoch awaiting worker ack. */
+  isStaleEpoch(statsEpoch: number): boolean {
+    return this.awaitingNewEpoch && statsEpoch === this.awaitedOldEpoch;
+  }
+
   /**
    * Ingests an authoritative worker snapshot, reconciles state-time deltas (without
    * double-counting parked estimates), splits completed intervals into exact `1,000 ms` buckets,
    * and detects automatic `Since Change` transitions. Returns `true` if a bucket finalized.
    */
   onSnapshot(snap: CpuSnapshot, nowMs: number, isThrottled: boolean): boolean {
-    const prevRunState = this.runState;
-    const wasPausedLike = this.isPausedLike(prevRunState);
-    const wasWaitingKbd = prevRunState === ActualRunState.WAITING_KBD;
-    const isNowPausedLike = this.isPausedLike(snap.actualRunState);
-    const isNowRunning =
-      snap.actualRunState === ActualRunState.RUNNING ||
-      snap.actualRunState === ActualRunState.SLEEPING_THROTTLED;
-
-    this.isThrottled = isThrottled;
-    this.runState = snap.actualRunState;
-
     // Ignore stale in-flight snapshots emitted before the worker processed Reset/Load ROM.
     if (this.awaitingNewEpoch) {
-      if (snap.statsEpoch === this.awaitedOldEpoch && snap.cycles >= this.lastWorkerCycles) {
+      if (snap.statsEpoch === this.awaitedOldEpoch) {
         return false;
       }
       this.awaitingNewEpoch = false;
@@ -518,6 +513,17 @@ export class StatsCollector {
     ) {
       this.resetWorkerBaseline(snap.statsEpoch);
     }
+
+    const prevRunState = this.runState;
+    const wasPausedLike = this.isPausedLike(prevRunState);
+    const wasWaitingKbd = prevRunState === ActualRunState.WAITING_KBD;
+    const isNowPausedLike = this.isPausedLike(snap.actualRunState);
+    const isNowRunning =
+      snap.actualRunState === ActualRunState.RUNNING ||
+      snap.actualRunState === ActualRunState.SLEEPING_THROTTLED;
+
+    this.isThrottled = isThrottled;
+    this.runState = snap.actualRunState;
 
     if (
       snap.cycles > 0n ||

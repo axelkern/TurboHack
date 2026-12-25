@@ -226,6 +226,7 @@ export const StatusIndex = {
   HOST_CLOCK_FLAGS: 10,
   HOST_CLOCK_RATIO_MILLI: 11,
   HOST_CLOCK_SEQ: 12,
+  /** Legacy/unused: `statsEpoch` is now published atomically inside `SnapshotF64Index.STATS_EPOCH`. */
   STATS_EPOCH: 13,
 } as const;
 
@@ -296,6 +297,7 @@ export const SnapshotF64Index = {
   ACTIVE_EXEC_MS: 6,
   THROTTLED_SLEEP_MS: 7,
   KBD_IDLE_MS: 8,
+  STATS_EPOCH: 9,
 } as const;
 
 /** Allocated backing memory for the emulator engine. */

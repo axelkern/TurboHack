@@ -286,6 +286,7 @@ function publishCurrentSnapshot(nowMs: number, actualMode: number): void {
     activeExecMs,
     throttledSleepMs,
     kbdIdleMs,
+    statsEpoch,
   });
 }
 
@@ -295,9 +296,8 @@ function resetWorkerStateTimers(bumpEpoch: boolean): void {
   kbdIdleMs = 0;
   fallbackParkedKind = null;
   fallbackParkedSinceMs = null;
-  if (bumpEpoch && views) {
+  if (bumpEpoch) {
     statsEpoch = (statsEpoch + 1) | 0;
-    storeInt32(views.status, StatusIndex.STATS_EPOCH, statsEpoch, views.isShared);
   }
 }
 
@@ -492,6 +492,17 @@ function processPendingCommands(nowMs: number): boolean {
         }
         clockMeter.start(nowMs, 0n);
       }
+      const willRunAfterReset =
+        autoStart ||
+        loadInt32(ctrl, CtrlIndex.DESIRED_RUN_STATE, isShared) === DesiredRunState.RUNNING;
+      setActualRunState(willRunAfterReset ? ActualRunState.RUNNING : ActualRunState.PAUSED);
+      publishCurrentSnapshot(
+        nowMs,
+        resolveEffectiveMode(lastRequestedExecutionMode, currentTargetHz),
+      );
+      if (!isShared) {
+        lastSnapshotTimeMs = Number.NEGATIVE_INFINITY;
+      }
       fallbackForceVram = true;
       break;
     }
@@ -511,6 +522,16 @@ function processPendingCommands(nowMs: number): boolean {
       publishSafepointPollCycles(fullResetPollCycles);
       clockMeter.reset(nowMs, 0n);
       pacing.reanchor(nowMs);
+      const willRunAfterFullReset =
+        loadInt32(ctrl, CtrlIndex.DESIRED_RUN_STATE, isShared) === DesiredRunState.RUNNING;
+      setActualRunState(willRunAfterFullReset ? ActualRunState.RUNNING : ActualRunState.PAUSED);
+      publishCurrentSnapshot(
+        nowMs,
+        resolveEffectiveMode(lastRequestedExecutionMode, currentTargetHz),
+      );
+      if (!isShared) {
+        lastSnapshotTimeMs = Number.NEGATIVE_INFINITY;
+      }
       fallbackForceVram = true;
       break;
     }
@@ -631,6 +652,15 @@ function processPendingCommands(nowMs: number): boolean {
           ctrl[CtrlIndex.DESIRED_RUN_STATE] = DesiredRunState.PAUSED;
         }
         clockMeter.pause(nowMs);
+      }
+      const willRunAfterLoad = arg1 === 1;
+      setActualRunState(willRunAfterLoad ? ActualRunState.RUNNING : ActualRunState.PAUSED);
+      publishCurrentSnapshot(
+        nowMs,
+        resolveEffectiveMode(lastRequestedExecutionMode, currentTargetHz),
+      );
+      if (!isShared) {
+        lastSnapshotTimeMs = Number.NEGATIVE_INFINITY;
       }
       fallbackForceVram = true;
       break;

@@ -42,7 +42,6 @@ describe('controlProtocol', () => {
     views.status[StatusIndex.HOST_CLOCK_FLAGS] = HostClockFlag.VALID;
     views.status[StatusIndex.HOST_CLOCK_RATIO_MILLI] = 970;
     views.status[StatusIndex.HOST_CLOCK_SEQ] = 7;
-    views.status[StatusIndex.STATS_EPOCH] = 3;
 
     publishSnapshot(views, {
       regA: -42,
@@ -63,6 +62,7 @@ describe('controlProtocol', () => {
       activeExecMs: 100.5,
       throttledSleepMs: 22.95,
       kbdIdleMs: 500.0,
+      statsEpoch: 3,
     });
 
     const snap = readSnapshot(views);
@@ -88,6 +88,33 @@ describe('controlProtocol', () => {
     expect(snap.hostClockRatioMilli).toBe(970);
     expect(snap.hostClockSeq).toBe(7);
     expect(snap.statsEpoch).toBe(3);
+
+    // Mutating the legacy StatusIndex.STATS_EPOCH slot out-of-band must not affect Seqlock reads.
+    views.status[StatusIndex.STATS_EPOCH] = 999;
+    expect(readSnapshot(views).statsEpoch).toBe(3);
+
+    publishSnapshot(views, {
+      regA: 0,
+      regD: 0,
+      regPc: 0,
+      regM: 0,
+      regMValid: false,
+      currentOpcode: 0,
+      actualMode: 0,
+      cycles: 0n,
+      vramWrites: 0n,
+      elapsedMs: 0,
+      instantHz: 0,
+      avgHz: 0,
+      instantVramWritesPerSec: 0,
+      segmentAvgHz: 0,
+      activeBurstHz: 0,
+      activeExecMs: 0,
+      throttledSleepMs: 0,
+      kbdIdleMs: 0,
+      statsEpoch: 4,
+    });
+    expect(readSnapshot(views).statsEpoch).toBe(4);
   });
 
   it('increments monotonic epochs when issuing commands', () => {

@@ -373,7 +373,7 @@ export class RuntimeHost {
 
     if (this.views.isShared) {
       // Ensure CPU worker is parked before mutating shared ROM words.
-      await this.pauseAndWait();
+      await this.pauseAndWait(200, false);
       const len = Math.min(instructions.length, 32768);
       this.views.rom.set(instructions.subarray(0, len), 0);
       const epoch = issueCommand(this.views, CommandType.LOAD_ROM, len, autoStart ? 1 : 0);
@@ -396,7 +396,7 @@ export class RuntimeHost {
   }
 
   /** Pauses execution and resolves once the CPU worker acknowledges the pause (SAB mode). */
-  async pauseAndWait(timeoutMs = 200): Promise<void> {
+  async pauseAndWait(timeoutMs = 200, emitFinalSnapshot = true): Promise<void> {
     if (!this.views || !this.cpuWorker) return;
     this.clearSettleTimer();
     if (!this.views.isShared) {
@@ -417,13 +417,17 @@ export class RuntimeHost {
         state !== ActualRunState.WAITING_KBD
       ) {
         this.enterIdleState(true);
-        this.emitSnapshot(readSnapshot(this.views));
+        if (emitFinalSnapshot) {
+          this.emitSnapshot(readSnapshot(this.views));
+        }
         return;
       }
       await new Promise((r) => setTimeout(r, 1));
     }
     this.enterIdleState(true);
-    this.emitSnapshot(readSnapshot(this.views));
+    if (emitFinalSnapshot) {
+      this.emitSnapshot(readSnapshot(this.views));
+    }
   }
 
   /** Starts/resumes CPU execution. */

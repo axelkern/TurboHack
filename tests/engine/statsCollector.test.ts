@@ -1263,4 +1263,141 @@ describe('StatsCollector', () => {
     expect(peaks.peakSinceResetHz).toBe(view.scopes.sinceReset.peakHz);
     expect(peaks.peakForRomHz).toBe(view.scopes.rom.peakHz);
   });
+
+  it('rejects stale old-epoch snapshots after onRomLoaded even when paused or cycles regress', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 5_000_000_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.rom.cycles).toBe(5_000_000_000n);
+
+    // Drag/load a new ROM while the old ROM is actively running.
+    collector.onRomLoaded();
+    expect(collector.isStaleEpoch(1)).toBe(true);
+    expect(collector.isStaleEpoch(2)).toBe(false);
+    expect(collector.getSnapshot().runState).toBe(ActualRunState.PAUSED);
+
+    // Stale old-epoch RUNNING snapshot (even with lower cycles) must be ignored without mutating runState.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.RUNNING,
+          cycles: 1_000n,
+          activeExecMs: 10,
+          statsEpoch: 1,
+        }),
+        1_020,
+        false,
+      ),
+    ).toBe(false);
+    expect(collector.getSnapshot().runState).toBe(ActualRunState.PAUSED);
+    expect(collector.getSnapshot().scopes.rom.cycles).toBe(0n);
+
+    // Stale old-epoch PAUSED snapshot emitted by pauseAndWait() must also be ignored.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.PAUSED,
+          cycles: 5_100_000_000n,
+          activeExecMs: 1_050,
+          statsEpoch: 1,
+        }),
+        1_030,
+        false,
+      ),
+    ).toBe(false);
+    expect(collector.isStaleEpoch(1)).toBe(true);
+    expect(collector.getSnapshot().scopes.sinceReset.cycles).toBe(0n);
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(0n);
+
+    // First new-epoch snapshot (epoch 2) starts cleanly with only the new ROM's cycles & time.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 0n,
+        activeExecMs: 0,
+        statsEpoch: 2,
+      }),
+      1_040,
+      false,
+    );
+    expect(collector.isStaleEpoch(1)).toBe(false);
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 2_000_000n,
+        activeExecMs: 500,
+        statsEpoch: 2,
+      }),
+      1_540,
+      false,
+    );
+    const view = collector.getSnapshot();
+    expect(view.scopes.sinceChange.cycles).toBe(2_000_000n);
+    expect(view.scopes.sinceReset.cycles).toBe(2_000_000n);
+    expect(view.scopes.rom.cycles).toBe(2_000_000n);
+    expect(view.scopes.manual.cycles).toBe(2_000_000n);
+    expect(view.scopes.sinceReset.activeExecMs).toBeCloseTo(500);
+  });
+
+  it('rejects stale old-epoch snapshots after auto-running Reset while keeping rolling windows', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 4_000_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    collector.onReset(true);
+    expect(collector.isStaleEpoch(1)).toBe(true);
+    expect(collector.getSnapshot().scopes.last1s.effectiveHz).toBeCloseTo(4_000_000);
+    expect(collector.getSnapshot().scopes.trim5s.effectiveHz).toBeCloseTo(4_000_000);
+
+    // Stale lower-cycle and PAUSED snapshots from old epoch must be dropped.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.PAUSED,
+          cycles: 500_000n,
+          activeExecMs: 100,
+          statsEpoch: 1,
+        }),
+        1_050,
+        false,
+      ),
+    ).toBe(false);
+    expect(collector.getSnapshot().runState).toBe(ActualRunState.RUNNING);
+    expect(collector.getSnapshot().scopes.sinceReset.cycles).toBe(0n);
+
+    // New epoch accumulates cleanly in Since Change & Since Reset while adding to ROM.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        activeExecMs: 250,
+        statsEpoch: 2,
+      }),
+      1_250,
+      false,
+    );
+    const view = collector.getSnapshot();
+    expect(view.scopes.sinceChange.cycles).toBe(1_000_000n);
+    expect(view.scopes.sinceReset.cycles).toBe(1_000_000n);
+    expect(view.scopes.rom.cycles).toBe(5_000_000n);
+    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(4_000_000);
+  });
 });

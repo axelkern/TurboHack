@@ -77,6 +77,7 @@ export interface CpuSnapshotWriteData {
   readonly activeExecMs: number;
   readonly throttledSleepMs: number;
   readonly kbdIdleMs: number;
+  readonly statsEpoch: number;
 }
 
 /** Atomically reads an Int32 slot when backed by SharedArrayBuffer, or reads directly otherwise. */
@@ -189,6 +190,7 @@ export function publishSnapshot(
   snapshotF64[SnapshotF64Index.ACTIVE_EXEC_MS] = data.activeExecMs;
   snapshotF64[SnapshotF64Index.THROTTLED_SLEEP_MS] = data.throttledSleepMs;
   snapshotF64[SnapshotF64Index.KBD_IDLE_MS] = data.kbdIdleMs;
+  snapshotF64[SnapshotF64Index.STATS_EPOCH] = data.statsEpoch;
 
   // Transition sequence to even so readers observe a stable snapshot.
   addInt32(snapshotI32, SnapshotI32Index.SEQUENCE, 1, isShared);
@@ -232,6 +234,7 @@ export function readSnapshot(views: {
     const activeExecMs = snapshotF64[SnapshotF64Index.ACTIVE_EXEC_MS] ?? 0;
     const throttledSleepMs = snapshotF64[SnapshotF64Index.THROTTLED_SLEEP_MS] ?? 0;
     const kbdIdleMs = snapshotF64[SnapshotF64Index.KBD_IDLE_MS] ?? 0;
+    const statsEpoch = Math.trunc(snapshotF64[SnapshotF64Index.STATS_EPOCH] ?? 0);
 
     const seq2 = loadInt32(snapshotI32, SnapshotI32Index.SEQUENCE, isShared);
     if (seq1 === seq2) {
@@ -271,7 +274,7 @@ export function readSnapshot(views: {
         hostClockFlags: loadInt32(status, StatusIndex.HOST_CLOCK_FLAGS, isShared),
         hostClockRatioMilli: loadInt32(status, StatusIndex.HOST_CLOCK_RATIO_MILLI, isShared),
         hostClockSeq: loadInt32(status, StatusIndex.HOST_CLOCK_SEQ, isShared),
-        statsEpoch: loadInt32(status, StatusIndex.STATS_EPOCH, isShared),
+        statsEpoch,
       };
     }
   }
@@ -313,7 +316,7 @@ export function readSnapshot(views: {
     hostClockFlags: loadInt32(status, StatusIndex.HOST_CLOCK_FLAGS, isShared),
     hostClockRatioMilli: loadInt32(status, StatusIndex.HOST_CLOCK_RATIO_MILLI, isShared),
     hostClockSeq: loadInt32(status, StatusIndex.HOST_CLOCK_SEQ, isShared),
-    statsEpoch: loadInt32(status, StatusIndex.STATS_EPOCH, isShared),
+    statsEpoch: Math.trunc(snapshotF64[SnapshotF64Index.STATS_EPOCH] ?? 0),
   };
 }
 
