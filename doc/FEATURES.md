@@ -93,7 +93,7 @@
 
 - **Live Engine Switching (`JS JIT` ↔ `Wasm JIT (Experimental)` ↔ `Reference Interpreter`):**
   - Switch execution engine at any time in **Settings → Hardware & Safety** without reloading the ROM.
-  - **Exact Status Feedback During Fallbacks:** Automatically falls back to cycle-accurate single-step execution while a keystroke paste script is queued or streaming (`isPasteActive`) or throttling below `100 kHz`, displaying `Interpreter (auto paste)` or `Interpreter (auto <0.1 MHz)` — and falls back from `Wasm JIT` to **`JS JIT (Wasm fallback)`** whenever `Warn`/`Stop` safety mode or I/O plugins are active — so the mode indicator is honest about the active engine.
+  - **Exact Status Feedback During Fallbacks:** Automatically falls back to cycle-accurate single-step execution while a keystroke paste script is queued or streaming (`isPasteActive`) or throttling below `100 kHz`, displaying `Interpreter (auto paste)` or `Interpreter (auto <0.1 MHz)` — and falls back from `Wasm JIT` to **`JS JIT (Wasm fallback)`** only when WebAssembly is unavailable (`Ignore`, `Warn`, `Stop`, and active I/O plugins all execute natively in WASM with 0% overhead when off) — so the mode indicator is honest about the active engine.
 - **Hardware-Exact Simultaneous Clock-Edge Order:**
   - Evaluates `y = M[A]` -> `ALU(D, y)` -> `PC` jump target (using pre-update `A`) -> write `M[preA]` -> update `A` -> update `D`, guaranteeing edge cases like `A=0;JMP` and `AM=M-1;JNE` behave identically to Hack silicon.
 - **Optional Hardware ALU, Program Halt Detection & Smart Keyboard-Idle:**

@@ -1,8 +1,8 @@
 /**
  * Purpose: 3-way differential verification suite asserting 100% bit- and cycle-exact equivalence
- * between `HackInterpreter`, `JsJitRuntime`, and Stage 1 `WasmJitRuntime` (`Ignore` mode) across
- * edge cases, 64-pattern ALU, safepoint interrupts & register edits, built-in demos, seeded random
- * programs, and local `roms/*`.
+ * between `HackInterpreter`, `JsJitRuntime`, and `WasmJitRuntime` across `Ignore`/`Warn`/`Stop`
+ * safety profiles, edge cases, 64-pattern ALU, safepoint interrupts & register edits, built-in
+ * demos, seeded random programs, and local `roms/*`.
  */
 
 import fs from 'node:fs';
@@ -98,18 +98,16 @@ function createHarness(
 
   let wasmCpu: HackInterpreter | undefined;
   let wasmJit: WasmJitRuntime | undefined;
-  if (illegalMode === IllegalAccessMode.IGNORE) {
-    const wasmAlloc = createSharedMemory(false);
-    if (wasmAlloc.wasmMemory) {
-      const wasmViews = attachMemoryViews(wasmAlloc.buffer, wasmAlloc.isShared);
-      initViews(wasmViews);
-      wasmCpu = new HackInterpreter(wasmViews);
-      wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
-      wasmCpu.loadRom(romInstructions);
-      wasmJit.onRomLoaded(romInstructions.length);
-      if (opts.initialA !== undefined) wasmCpu.regA = opts.initialA;
-      if (opts.initialD !== undefined) wasmCpu.regD = opts.initialD;
-    }
+  const wasmAlloc = createSharedMemory(false);
+  if (wasmAlloc.wasmMemory) {
+    const wasmViews = attachMemoryViews(wasmAlloc.buffer, wasmAlloc.isShared);
+    initViews(wasmViews);
+    wasmCpu = new HackInterpreter(wasmViews);
+    wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
+    wasmCpu.loadRom(romInstructions);
+    wasmJit.onRomLoaded(romInstructions.length);
+    if (opts.initialA !== undefined) wasmCpu.regA = opts.initialA;
+    if (opts.initialD !== undefined) wasmCpu.regD = opts.initialD;
   }
 
   return {
@@ -797,7 +795,7 @@ describe('JS-JIT differential verification', () => {
     // Run each key ('1'..'6') in WARN mode with hardwareAlu=false, allowHighBitJump=false.
     for (const key of ['1', '2', '3', '4', '5', '6'] as const) {
       const code = key.charCodeAt(0);
-      const { cpu, jitCpu, jit } = createHarness(rom, {
+      const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom, {
         illegalMode: IllegalAccessMode.WARN,
         hardwareAlu: false,
       });
@@ -813,6 +811,14 @@ describe('JS-JIT differential verification', () => {
         expect(j.fault, `diag key=${key}: fault`).toEqual(r.fault);
         expect(j.cyclesExecuted, `diag key=${key}: cycles`).toBe(r.cyclesExecuted);
         assertExactMatch(cpu, jitCpu, `diag key=${key}`);
+        if (wasmCpu && wasmJit) {
+          wasmCpu.views.input[InputIndex.KBD_KEYCODE] = kbd;
+          wasmCpu.syncKeyboardRegister();
+          const w = wasmJit.runCycles(cycles, true);
+          expect(w.fault, `diag key=${key} [WASM]: fault`).toEqual(r.fault);
+          expect(w.cyclesExecuted, `diag key=${key} [WASM]: cycles`).toBe(r.cyclesExecuted);
+          assertExactMatch(cpu, wasmCpu, `diag key=${key} [WASM]`);
+        }
       };
 
       runBoth(300_000, 0);
@@ -823,6 +829,11 @@ describe('JS-JIT differential verification', () => {
       expect(readWarningLog(jitCpu.views).entries, `diag key=${key}: warnLog`).toEqual(
         readWarningLog(cpu.views).entries,
       );
+      if (wasmCpu) {
+        expect(readWarningLog(wasmCpu.views).entries, `diag key=${key} [WASM]: warnLog`).toEqual(
+          readWarningLog(cpu.views).entries,
+        );
+      }
     }
 
     // STOP mode check for keys 1..4 produces exact expected ErrorCode.
@@ -833,7 +844,7 @@ describe('JS-JIT differential verification', () => {
       ['4', 4], // ILLEGAL_OPCODE
     ];
     for (const [key, errCode] of expectedStopCode) {
-      const { cpu, jitCpu, jit } = createHarness(rom, {
+      const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom, {
         illegalMode: IllegalAccessMode.STOP,
         hardwareAlu: false,
       });
@@ -848,10 +859,18 @@ describe('JS-JIT differential verification', () => {
       expect(j.fault, `diag STOP key=${key}`).toEqual(r.fault);
       expect(r.fault?.code, `diag STOP key=${key}: code`).toBe(errCode);
       assertExactMatch(cpu, jitCpu, `diag STOP key=${key}`);
+      if (wasmCpu && wasmJit) {
+        wasmJit.runCycles(300_000, true);
+        wasmCpu.views.input[InputIndex.KBD_KEYCODE] = key.charCodeAt(0);
+        wasmCpu.syncKeyboardRegister();
+        const w = wasmJit.runCycles(100_000, true);
+        expect(w.fault, `diag STOP key=${key} [WASM]`).toEqual(r.fault);
+        assertExactMatch(cpu, wasmCpu, `diag STOP key=${key} [WASM]`);
+      }
     }
 
     // Key 5 with hardwareAlu: true -> PASS (RAM[11] === 131, RAM[12] === 0, RAM[13] === -1).
-    const { cpu, jitCpu, jit } = createHarness(rom, {
+    const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom, {
       illegalMode: IllegalAccessMode.STOP,
       hardwareAlu: true,
     });
@@ -866,6 +885,14 @@ describe('JS-JIT differential verification', () => {
     expect(j5.fault).toBeNull();
     expect(r5.fault).toBeNull();
     assertExactMatch(cpu, jitCpu, 'diag key=5 hwOn');
+    if (wasmCpu && wasmJit) {
+      wasmJit.runCycles(300_000, true);
+      wasmCpu.views.input[InputIndex.KBD_KEYCODE] = '5'.charCodeAt(0);
+      wasmCpu.syncKeyboardRegister();
+      const w5 = wasmJit.runCycles(100_000, true);
+      expect(w5.fault).toBeNull();
+      assertExactMatch(cpu, wasmCpu, 'diag key=5 hwOn [WASM]');
+    }
     expect(cpu.views.ram[11]).toBe(64 * 2 + 3);
     expect(cpu.views.ram[12]).toBe(0);
     expect(cpu.views.ram[13]).toBe(-1);
@@ -895,6 +922,17 @@ describe('JS-JIT differential verification', () => {
         expect((r6.fault?.address ?? 0) & 0x8000).toBe(0x8000);
       }
       assertExactMatch(h6.cpu, h6.jitCpu, `diag key=6 allow=${allowHighBitJump}`);
+      if (h6.wasmCpu && h6.wasmJit) {
+        h6.wasmJit.runCycles(300_000, true);
+        h6.wasmCpu.views.input[InputIndex.KBD_KEYCODE] = '6'.charCodeAt(0);
+        h6.wasmCpu.syncKeyboardRegister();
+        const w6 = h6.wasmJit.runCycles(100_000, true);
+        expect(w6.fault, `diag key=6 allow=${allowHighBitJump} [WASM]: fault`).toEqual(r6.fault);
+        expect(w6.cyclesExecuted, `diag key=6 allow=${allowHighBitJump} [WASM]: cycles`).toBe(
+          r6.cyclesExecuted,
+        );
+        assertExactMatch(h6.cpu, h6.wasmCpu, `diag key=6 allow=${allowHighBitJump} [WASM]`);
+      }
     }
   }, 60_000);
 
@@ -973,10 +1011,14 @@ describe('JS-JIT differential verification', () => {
         IllegalAccessMode.STOP,
       ] as const) {
         for (const allowHighBitJump of [false, true] as const) {
-          const { cpu, jitCpu, jit } = createHarness(rom, { illegalMode, allowHighBitJump });
+          const { cpu, jitCpu, jit, wasmCpu, wasmJit } = createHarness(rom, {
+            illegalMode,
+            allowHighBitJump,
+          });
           if (c.r0 !== undefined) {
             cpu.views.ram[0] = c.r0;
             jitCpu.views.ram[0] = c.r0;
+            if (wasmCpu) wasmCpu.views.ram[0] = c.r0;
           }
           const r = cpu.runCycles(12, false);
           const j = jit.runCycles(12, true);
@@ -987,6 +1029,15 @@ describe('JS-JIT differential verification', () => {
             readWarningLog(cpu.views).entries,
           );
           assertExactMatch(cpu, jitCpu, tag);
+          if (wasmCpu && wasmJit) {
+            const w = wasmJit.runCycles(12, true);
+            expect(w.fault, `${tag} [WASM]: fault`).toEqual(r.fault);
+            expect(w.cyclesExecuted, `${tag} [WASM]: cycles`).toBe(r.cyclesExecuted);
+            expect(readWarningLog(wasmCpu.views).entries, `${tag} [WASM]: warnLog`).toEqual(
+              readWarningLog(cpu.views).entries,
+            );
+            assertExactMatch(cpu, wasmCpu, `${tag} [WASM]`);
+          }
         }
       }
     }

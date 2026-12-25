@@ -44,7 +44,6 @@ import {
   ErrorCode,
   ExecutionMode,
   HostClockFlag,
-  IllegalAccessMode,
   INITIAL_WASM_PAGES,
   InputIndex,
   MAX_WASM_PAGES,
@@ -648,6 +647,7 @@ function processPendingCommands(nowMs: number): boolean {
           const sanitized = sanitizePluginsConfig(parsed, BUILTIN_PLUGINS);
           if (applyPluginsConfigToBus(mmioBus, sanitized, BUILTIN_PLUGINS, pluginInstances)) {
             jit?.onPluginsConfigChanged();
+            wasmJit?.onPluginsConfigChanged();
             haltDetector.onExternalActivity();
           }
         } catch {
@@ -699,8 +699,7 @@ function resolveEffectiveMode(requestedMode: number, targetHz: number): number {
       return ExecutionMode.JS_JIT_EXACT;
     }
     if (requestedMode === ExecutionMode.WASM_JIT) {
-      const illegalMode = loadInt32(views.ctrl, CtrlIndex.ILLEGAL_ACCESS_MODE, views.isShared);
-      if (wasmJit !== null && illegalMode === IllegalAccessMode.IGNORE && !mmioBus.isActive()) {
+      if (wasmJit !== null) {
         return ExecutionMode.WASM_JIT;
       }
       return jit !== null ? ExecutionMode.WASM_JIT_FALLBACK : ExecutionMode.INTERPRETER;
@@ -1189,7 +1188,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       jit = new JsJitRuntime(views, cpu, undefined, mmioBus);
       wasmJit =
         workerWasmMem && isWasmJitSupported()
-          ? new WasmJitRuntime(views, cpu, workerWasmMem)
+          ? new WasmJitRuntime(views, cpu, workerWasmMem, undefined, { mmioBus })
           : null;
       halted = false;
       waitingKbd = false;
@@ -1375,6 +1374,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       const sanitized = sanitizePluginsConfig(msg.config, BUILTIN_PLUGINS);
       if (applyPluginsConfigToBus(mmioBus, sanitized, BUILTIN_PLUGINS, pluginInstances)) {
         jit?.onPluginsConfigChanged();
+        wasmJit?.onPluginsConfigChanged();
         haltDetector.onExternalActivity();
       }
       break;

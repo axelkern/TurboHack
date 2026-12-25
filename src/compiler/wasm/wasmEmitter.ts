@@ -1,13 +1,16 @@
 /**
  * Purpose: Step 2 WebAssembly binary emitter lowering target-agnostic `StructuredRegion` trees
- * (`Ignore` mode in Stage 1) into batched multi-region WASM modules, a table miss stub, and a
- * tail-call or loop/call_indirect dispatcher sharing zero-copy linear memory with the engine.
+ * (`Ignore`, `Warn`, `Stop`, and modular MMIO plugin profiles) into batched multi-region WASM
+ * modules, a table miss stub, and a tail-call or loop/call_indirect dispatcher sharing zero-copy
+ * linear memory with the engine.
  * Public API: WasmExitTag, WasmExitTagValue, WasmEmitOptions, WasmRegionBatchItem,
  * WasmBatchOptions, emitWasmMissStubModule(), emitWasmDispatchModule(), emitWasmRegionBatch().
  * Usage: const bytes = emitWasmRegionBatch(items, { isSharedMemory, useTailCalls });
  */
 
 import {
+  ErrorCode,
+  IllegalAccessMode,
   INITIAL_WASM_PAGES,
   MAX_ROM_WORDS,
   MAX_WASM_PAGES,
@@ -16,10 +19,14 @@ import {
   WASM_SCRATCH_BUDGET,
   WASM_SCRATCH_D,
   WASM_SCRATCH_FAST_HALT,
+  WASM_SCRATCH_FAULT_ADDR,
+  WASM_SCRATCH_FAULT_CODE,
   WASM_SCRATCH_SOURCE_PC,
   WASM_SCRATCH_VRAM_WRITES,
+  WASM_SCRATCH_WARNINGS,
 } from '../../engine/memory/memoryLayout.js';
-import { HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/hack/isa.js';
+import { MMIO_UNMAPPED, MmioWriteResult } from '../../engine/plugins/types.js';
+import { HACK_KBD_ADDR, HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/hack/isa.js';
 import { LocalSlot, type BranchCond, type ExitTarget, type ValId } from '../ir/ssaIr.js';
 import type { CompileProfile } from '../profile.js';
 import type {
@@ -30,6 +37,7 @@ import type {
 import {
   encodeActiveElemSegment,
   encodeFuncExport,
+  encodeFuncImport,
   encodeFuncType,
   encodeFunctionBody,
   encodeMemoryImport,
@@ -51,6 +59,7 @@ export const WasmExitTag = {
   INDIRECT_PROFILE: 3,
   SUSPECT_HALT: 4,
   CHAIN: 5,
+  FAULT: 6,
 } as const;
 export type WasmExitTagValue = (typeof WasmExitTag)[keyof typeof WasmExitTag];
 
@@ -90,6 +99,16 @@ const DISPATCH_FUNC_TYPE = encodeFuncType(
   [WasmValType.I32, WasmValType.I32, WasmValType.I32, WasmValType.I32],
   [WasmValType.I32],
 );
+
+const ON_WARN_FUNC_TYPE = encodeFuncType([WasmValType.I32, WasmValType.I32, WasmValType.I32], []);
+const MMIO_READ_FUNC_TYPE = encodeFuncType([WasmValType.I32], [WasmValType.I32]);
+const MMIO_WRITE_FUNC_TYPE = encodeFuncType([WasmValType.I32, WasmValType.I32], [WasmValType.I32]);
+
+interface WasmBatchImportIndices {
+  readonly onWarnFuncIdx: number;
+  readonly mmioReadFuncIdx: number;
+  readonly mmioWriteFuncIdx: number;
+}
 
 const VRAM_SPAN = HACK_VRAM_END - HACK_VRAM_START;
 
@@ -271,13 +290,21 @@ interface ActivePromotedLoop {
   readonly slots: readonly PromotedLocalInfo[];
 }
 
-function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8Array {
+function emitRegionBody(
+  item: WasmRegionBatchItem,
+  useTailCalls: boolean,
+  importIndices: WasmBatchImportIndices,
+): Uint8Array {
   const { entryPc, structured, profile, emitOptions } = item;
+  const isWarnMode = profile.illegalAccessMode === IllegalAccessMode.WARN;
+  const isStopMode = profile.illegalAccessMode === IllegalAccessMode.STOP;
+  const pluginsEnabled = profile.pluginsEnabled;
   const profileIndirectExits = emitOptions?.profileIndirectExits === true;
   const reportGuardFallback = emitOptions?.reportGuardFallback !== false;
   const scan = scanStructuredRegion(structured.body);
+  // Disable single-budget inlining in STOP mode so LOCAL_BUDGET stays exact at faulting ops.
   const inlineSingleBudget =
-    !structured.hasLoop && scan.totalAddCycles === 1 && scan.opsBlockCount === 1;
+    !structured.hasLoop && scan.totalAddCycles === 1 && scan.opsBlockCount === 1 && !isStopMode;
 
   const code = new WasmCodeWriter(256);
   let nextLocal = FIRST_EXTRA_LOCAL;
@@ -295,9 +322,14 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
   const controlStack: ControlFrame[] = [];
   let currentLoopDepth = 0;
 
-  // Scratch locals for single-budget exit math and indirect PC masking.
+  // Scratch locals for single-budget exit math, indirect PC masking, and MMIO write results.
   let singleBudgetTemp = -1;
   let exitPcTemp = -1;
+  let mmioTmpLocal = -1;
+  const getMmioTmp = (): number => {
+    if (mmioTmpLocal < 0) mmioTmpLocal = allocLocal();
+    return mmioTmpLocal;
+  };
 
   const pushFrame = (frame: ControlFrame): void => {
     controlStack.push(frame);
@@ -397,6 +429,19 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
     code.i32Store(WASM_SCRATCH_VRAM_WRITES);
   };
 
+  const emitWarnEvent = (errCode: number, warnPc: number, emitPushAddr: () => void): void => {
+    code.i32Const(0);
+    code.i32Const(0);
+    code.i32Load(WASM_SCRATCH_WARNINGS);
+    code.i32Const(1);
+    code.op(WasmOp.I32_ADD);
+    code.i32Store(WASM_SCRATCH_WARNINGS);
+    code.i32Const(errCode);
+    code.i32Const(warnPc);
+    emitPushAddr();
+    code.call(importIndices.onWarnFuncIdx);
+  };
+
   const emitPromotedFlushes = (targetLabel?: string, inclusive = true): void => {
     const minDepth =
       targetLabel !== undefined
@@ -446,6 +491,39 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
     code.i32Const(0);
     code.i32Const(entryPc & 0x7fff);
     code.i32Store(WASM_SCRATCH_SOURCE_PC);
+  };
+
+  const emitFaultReturn = (
+    errCode: number,
+    pc: number,
+    preA: ValId | null,
+    preD: ValId | null,
+    emitPushAddr: () => void,
+    pendingVramWrites: number,
+  ): void => {
+    if (pendingVramWrites > 0) {
+      emitVramCounterAdd(pendingVramWrites);
+    }
+    emitPromotedFlushes();
+    code.i32Const(0);
+    code.i32Const(errCode);
+    code.i32Store(WASM_SCRATCH_FAULT_CODE);
+    code.i32Const(0);
+    emitPushAddr();
+    code.i32Store(WASM_SCRATCH_FAULT_ADDR);
+    code.i32Const((WasmExitTag.FAULT << 16) | (pc & 0x7fff));
+    if (preA !== null) {
+      emitPushVal(preA);
+    } else {
+      code.localGet(LOCAL_A);
+    }
+    if (preD !== null) {
+      emitPushVal(preD);
+    } else {
+      code.localGet(LOCAL_D);
+    }
+    code.localGet(LOCAL_BUDGET);
+    code.ret();
   };
 
   const emitTaggedReturn = (
@@ -606,7 +684,23 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
           }
           break;
         case 'IllegalOpcode':
-          // In Ignore mode illegal opcodes evaluate to 0.
+          if (isStopMode) {
+            emitFaultReturn(
+              ErrorCode.ILLEGAL_OPCODE,
+              op.fault.pc,
+              op.fault.preA,
+              op.fault.preD,
+              () => {
+                code.i32Const(op.opcode);
+              },
+              pendingVramWrites,
+            );
+            pendingVramWrites = 0;
+          } else if (isWarnMode) {
+            emitWarnEvent(ErrorCode.ILLEGAL_OPCODE, op.fault.pc, () => {
+              code.i32Const(op.opcode);
+            });
+          }
           if (inDispatchLoop) {
             const dstLocal = getOrAllocValLocal(op.dst);
             code.i32Const(0);
@@ -616,9 +710,63 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
             constMap.set(op.dst, 0);
           }
           break;
-        case 'CheckJumpTarget':
-          // Ignore mode omits fault/jump checks.
+        case 'CheckJumpTarget': {
+          if (
+            profile.illegalAccessMode === IllegalAccessMode.IGNORE ||
+            profile.allowHighBitJump ||
+            (op.constTarget !== null && op.constTarget >= 0)
+          ) {
+            break;
+          }
+          const isConstNeg = op.constTarget !== null;
+          const emitTargetAddr = (): void => {
+            if (isConstNeg) {
+              code.i32Const(op.constTarget & 0xffff);
+            } else {
+              emitPushVal(op.target);
+              code.i32Const(0xffff);
+              code.op(WasmOp.I32_AND);
+            }
+          };
+          const hasOuterCond = op.condVal !== undefined && op.cond !== undefined;
+          const hasInnerNeg = !isConstNeg;
+          if (hasOuterCond) {
+            emitCond(op.condVal, op.cond);
+            code.ifVoid();
+            pushFrame({ kind: 'if' });
+          }
+          if (hasInnerNeg) {
+            emitPushVal(op.target);
+            code.i32Const(0);
+            code.op(WasmOp.I32_LT_S);
+            code.ifVoid();
+            pushFrame({ kind: 'if' });
+          }
+          if (isStopMode) {
+            emitFaultReturn(
+              ErrorCode.ILLEGAL_PC,
+              op.fault?.pc ?? entryPc,
+              op.fault?.preA ?? null,
+              op.fault?.preD ?? null,
+              emitTargetAddr,
+              pendingVramWrites,
+            );
+            if (!hasOuterCond && !hasInnerNeg) {
+              pendingVramWrites = 0;
+            }
+          } else if (isWarnMode) {
+            emitWarnEvent(ErrorCode.ILLEGAL_PC, op.warnPc, emitTargetAddr);
+          }
+          if (hasInnerNeg) {
+            popFrame();
+            code.end();
+          }
+          if (hasOuterCond) {
+            popFrame();
+            code.end();
+          }
           break;
+        }
         case 'GetLocal': {
           const srcLocal = op.slot === LocalSlot.A ? LOCAL_A : LOCAL_D;
           const isReadOnly = op.slot === LocalSlot.A ? !structured.writesA : !structured.writesD;
@@ -728,34 +876,259 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
         }
         case 'LoadRam': {
           const c = op.constAddr;
-          if (c !== null) {
-            const eff = c & 0xffff;
-            const gLocal = guardRamLocals.get(eff);
+          if (c !== null && c >= 0 && c <= HACK_KBD_ADDR) {
+            const gLocal = guardRamLocals.get(c);
             if (gLocal !== undefined) {
               constMap.delete(op.dst);
               valToLocal.set(op.dst, gLocal);
               break;
             }
             const dstLocal = getOrAllocValLocal(op.dst);
-            emitRamLoadConst(eff);
+            emitRamLoadConst(c);
             code.localSet(dstLocal);
+          } else if (c !== null) {
+            const dstLocal = getOrAllocValLocal(op.dst);
+            if (pluginsEnabled && c > HACK_KBD_ADDR) {
+              code.i32Const(c);
+              code.call(importIndices.mmioReadFuncIdx);
+              code.localTee(dstLocal);
+              code.i32Const(MMIO_UNMAPPED);
+              code.op(WasmOp.I32_EQ);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+                emitRamLoadConst(c);
+                code.localSet(dstLocal);
+              } else if (isWarnMode) {
+                emitWarnEvent(ErrorCode.ILLEGAL_RAM_READ, op.warnPc ?? 0, () => {
+                  code.i32Const(c);
+                });
+                emitRamLoadConst(c);
+                code.localSet(dstLocal);
+              } else {
+                emitFaultReturn(
+                  ErrorCode.ILLEGAL_RAM_READ,
+                  op.fault?.pc ?? entryPc,
+                  op.fault?.preA ?? null,
+                  op.fault?.preD ?? null,
+                  () => {
+                    code.i32Const(c);
+                  },
+                  pendingVramWrites,
+                );
+              }
+              popFrame();
+              code.end();
+            } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+              emitRamLoadConst(c);
+              code.localSet(dstLocal);
+            } else if (isWarnMode) {
+              emitWarnEvent(ErrorCode.ILLEGAL_RAM_READ, op.warnPc ?? 0, () => {
+                code.i32Const(c);
+              });
+              emitRamLoadConst(c);
+              code.localSet(dstLocal);
+            } else {
+              emitFaultReturn(
+                ErrorCode.ILLEGAL_RAM_READ,
+                op.fault?.pc ?? entryPc,
+                op.fault?.preA ?? null,
+                op.fault?.preD ?? null,
+                () => {
+                  code.i32Const(c);
+                },
+                pendingVramWrites,
+              );
+              pendingVramWrites = 0;
+              code.i32Const(0);
+              code.localSet(dstLocal);
+            }
           } else {
             const dstLocal = getOrAllocValLocal(op.dst);
-            emitRamLoadDyn(op.addr, op.pureRamGuardSafe === true || op.vramGuardSafe === true);
-            code.localSet(dstLocal);
+            if (op.pureRamGuardSafe || op.vramGuardSafe) {
+              emitRamLoadDyn(op.addr, true);
+              code.localSet(dstLocal);
+            } else if (pluginsEnabled) {
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GT_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitPushVal(op.addr);
+              code.call(importIndices.mmioReadFuncIdx);
+              code.localTee(dstLocal);
+              code.i32Const(MMIO_UNMAPPED);
+              code.op(WasmOp.I32_EQ);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+                emitRamLoadDyn(op.addr, false);
+                code.localSet(dstLocal);
+              } else if (isWarnMode) {
+                emitWarnEvent(ErrorCode.ILLEGAL_RAM_READ, op.warnPc ?? 0, () => {
+                  emitPushVal(op.addr);
+                });
+                emitRamLoadDyn(op.addr, false);
+                code.localSet(dstLocal);
+              } else {
+                emitFaultReturn(
+                  ErrorCode.ILLEGAL_RAM_READ,
+                  op.fault?.pc ?? entryPc,
+                  op.fault?.preA ?? null,
+                  op.fault?.preD ?? null,
+                  () => {
+                    emitPushVal(op.addr);
+                  },
+                  pendingVramWrites,
+                );
+              }
+              popFrame();
+              code.end();
+              code.elseOp();
+              emitRamLoadDyn(op.addr, true);
+              code.localSet(dstLocal);
+              popFrame();
+              code.end();
+            } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+              emitRamLoadDyn(op.addr, false);
+              code.localSet(dstLocal);
+            } else if (isWarnMode) {
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GT_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitWarnEvent(ErrorCode.ILLEGAL_RAM_READ, op.warnPc ?? 0, () => {
+                emitPushVal(op.addr);
+              });
+              popFrame();
+              code.end();
+              emitRamLoadDyn(op.addr, false);
+              code.localSet(dstLocal);
+            } else {
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GT_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitFaultReturn(
+                ErrorCode.ILLEGAL_RAM_READ,
+                op.fault?.pc ?? entryPc,
+                op.fault?.preA ?? null,
+                op.fault?.preD ?? null,
+                () => {
+                  emitPushVal(op.addr);
+                },
+                pendingVramWrites,
+              );
+              popFrame();
+              code.end();
+              emitRamLoadDyn(op.addr, true);
+              code.localSet(dstLocal);
+            }
           }
           break;
         }
         case 'StoreRam': {
+          const emitDynValidRamStore = (addrVal: ValId, valVal: ValId): void => {
+            emitPushVal(addrVal);
+            code.i32Const(1);
+            code.op(WasmOp.I32_SHL);
+            emitPushVal(valVal);
+            code.i32Store16(RAM_OFFSET);
+            if (profile.countVramWrites) {
+              emitPushVal(addrVal);
+              code.i32Const(HACK_VRAM_START);
+              code.op(WasmOp.I32_SUB);
+              code.i32Const(VRAM_SPAN);
+              code.op(WasmOp.I32_LE_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitVramCounterAdd(1);
+              popFrame();
+              code.end();
+            }
+          };
+
           const c = op.constAddr;
-          if (c !== null) {
-            const eff = c & 0xffff;
+          if (c !== null && c >= 0 && c < HACK_KBD_ADDR) {
             code.i32Const(0);
             emitPushVal(op.val);
-            code.i32Store16(RAM_OFFSET + (eff << 1));
-            guardRamLocals.delete(eff);
+            code.i32Store16(RAM_OFFSET + (c << 1));
+            guardRamLocals.delete(c);
             if (profile.countVramWrites && op.regionTag === 'VRAM_CONST') {
               pendingVramWrites++;
+            }
+          } else if (c !== null) {
+            if (pluginsEnabled && c > HACK_KBD_ADDR) {
+              const mwLocal = getMmioTmp();
+              code.i32Const(c);
+              emitPushVal(op.val);
+              code.call(importIndices.mmioWriteFuncIdx);
+              code.localSet(mwLocal);
+              if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.UNMAPPED);
+                code.op(WasmOp.I32_EQ);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                code.i32Const(0);
+                emitPushVal(op.val);
+                code.i32Store16(RAM_OFFSET + ((c & 0xffff) << 1));
+                guardRamLocals.delete(c & 0xffff);
+                popFrame();
+                code.end();
+              } else if (isWarnMode) {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.HANDLED);
+                code.op(WasmOp.I32_NE);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitWarnEvent(ErrorCode.ILLEGAL_RAM_WRITE, op.warnPc ?? 0, () => {
+                  code.i32Const(c);
+                });
+                popFrame();
+                code.end();
+              } else {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.HANDLED);
+                code.op(WasmOp.I32_NE);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitFaultReturn(
+                  ErrorCode.ILLEGAL_RAM_WRITE,
+                  op.fault?.pc ?? entryPc,
+                  op.fault?.preA ?? null,
+                  op.fault?.preD ?? null,
+                  () => {
+                    code.i32Const(c);
+                  },
+                  pendingVramWrites,
+                );
+                popFrame();
+                code.end();
+              }
+            } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+              code.i32Const(0);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET + ((c & 0xffff) << 1));
+              guardRamLocals.delete(c & 0xffff);
+            } else if (isWarnMode) {
+              emitWarnEvent(ErrorCode.ILLEGAL_RAM_WRITE, op.warnPc ?? 0, () => {
+                code.i32Const(c);
+              });
+            } else {
+              emitFaultReturn(
+                ErrorCode.ILLEGAL_RAM_WRITE,
+                op.fault?.pc ?? entryPc,
+                op.fault?.preA ?? null,
+                op.fault?.preD ?? null,
+                () => {
+                  code.i32Const(c);
+                },
+                pendingVramWrites,
+              );
+              pendingVramWrites = 0;
             }
           } else if (op.pureRamGuardSafe) {
             emitPushVal(op.addr);
@@ -774,24 +1147,129 @@ function emitRegionBody(item: WasmRegionBatchItem, useTailCalls: boolean): Uint8
             }
           } else {
             guardRamLocals.clear();
-            emitPushVal(op.addr);
-            code.i32Const(0xffff);
-            code.op(WasmOp.I32_AND);
-            code.i32Const(1);
-            code.op(WasmOp.I32_SHL);
-            emitPushVal(op.val);
-            code.i32Store16(RAM_OFFSET);
-            if (profile.countVramWrites) {
+            if (pluginsEnabled) {
+              const mwLocal = getMmioTmp();
               emitPushVal(op.addr);
-              code.i32Const(HACK_VRAM_START);
-              code.op(WasmOp.I32_SUB);
-              code.i32Const(VRAM_SPAN);
-              code.op(WasmOp.I32_LE_U);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GE_U);
               code.ifVoid();
               pushFrame({ kind: 'if' });
-              emitVramCounterAdd(1);
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GT_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitPushVal(op.addr);
+              emitPushVal(op.val);
+              code.call(importIndices.mmioWriteFuncIdx);
+              code.localSet(mwLocal);
+              code.elseOp();
+              code.i32Const(MmioWriteResult.UNMAPPED);
+              code.localSet(mwLocal);
               popFrame();
               code.end();
+
+              if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.UNMAPPED);
+                code.op(WasmOp.I32_EQ);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitPushVal(op.addr);
+                code.i32Const(0xffff);
+                code.op(WasmOp.I32_AND);
+                code.i32Const(1);
+                code.op(WasmOp.I32_SHL);
+                emitPushVal(op.val);
+                code.i32Store16(RAM_OFFSET);
+                popFrame();
+                code.end();
+              } else if (isWarnMode) {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.HANDLED);
+                code.op(WasmOp.I32_NE);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitWarnEvent(ErrorCode.ILLEGAL_RAM_WRITE, op.warnPc ?? 0, () => {
+                  emitPushVal(op.addr);
+                });
+                popFrame();
+                code.end();
+              } else {
+                code.localGet(mwLocal);
+                code.i32Const(MmioWriteResult.HANDLED);
+                code.op(WasmOp.I32_NE);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitFaultReturn(
+                  ErrorCode.ILLEGAL_RAM_WRITE,
+                  op.fault?.pc ?? entryPc,
+                  op.fault?.preA ?? null,
+                  op.fault?.preD ?? null,
+                  () => {
+                    emitPushVal(op.addr);
+                  },
+                  pendingVramWrites,
+                );
+                popFrame();
+                code.end();
+              }
+              code.elseOp();
+              emitDynValidRamStore(op.addr, op.val);
+              popFrame();
+              code.end();
+            } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
+              emitPushVal(op.addr);
+              code.i32Const(0xffff);
+              code.op(WasmOp.I32_AND);
+              code.i32Const(1);
+              code.op(WasmOp.I32_SHL);
+              emitPushVal(op.val);
+              code.i32Store16(RAM_OFFSET);
+              if (profile.countVramWrites) {
+                emitPushVal(op.addr);
+                code.i32Const(HACK_VRAM_START);
+                code.op(WasmOp.I32_SUB);
+                code.i32Const(VRAM_SPAN);
+                code.op(WasmOp.I32_LE_U);
+                code.ifVoid();
+                pushFrame({ kind: 'if' });
+                emitVramCounterAdd(1);
+                popFrame();
+                code.end();
+              }
+            } else if (isWarnMode) {
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GE_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitWarnEvent(ErrorCode.ILLEGAL_RAM_WRITE, op.warnPc ?? 0, () => {
+                emitPushVal(op.addr);
+              });
+              code.elseOp();
+              emitDynValidRamStore(op.addr, op.val);
+              popFrame();
+              code.end();
+            } else {
+              emitPushVal(op.addr);
+              code.i32Const(HACK_KBD_ADDR);
+              code.op(WasmOp.I32_GE_U);
+              code.ifVoid();
+              pushFrame({ kind: 'if' });
+              emitFaultReturn(
+                ErrorCode.ILLEGAL_RAM_WRITE,
+                op.fault?.pc ?? entryPc,
+                op.fault?.preA ?? null,
+                op.fault?.preD ?? null,
+                () => {
+                  emitPushVal(op.addr);
+                },
+                pendingVramWrites,
+              );
+              popFrame();
+              code.end();
+              emitDynValidRamStore(op.addr, op.val);
             }
           }
           break;
@@ -1282,6 +1760,44 @@ export function emitWasmRegionBatch(
   if (items.length === 0) {
     throw new RangeError('emitWasmRegionBatch requires at least one region item');
   }
+  const needsOnWarn = items.some((it) => it.profile.illegalAccessMode === IllegalAccessMode.WARN);
+  const needsMmio = items.some((it) => it.profile.pluginsEnabled);
+
+  const types: Uint8Array[] = [REGION_FUNC_TYPE];
+  const imports: Uint8Array[] = [
+    encodeMemoryImport('env', 'mem', INITIAL_WASM_PAGES, MAX_WASM_PAGES, options.isSharedMemory),
+    encodeTableImport('env', 'tbl', MAX_ROM_WORDS),
+  ];
+
+  let nextImportFuncIdx = 0;
+  let onWarnFuncIdx = -1;
+  let mmioReadFuncIdx = -1;
+  let mmioWriteFuncIdx = -1;
+
+  if (needsOnWarn) {
+    const onWarnTypeIdx = types.length;
+    types.push(ON_WARN_FUNC_TYPE);
+    imports.push(encodeFuncImport('env', 'onWarn', onWarnTypeIdx));
+    onWarnFuncIdx = nextImportFuncIdx++;
+  }
+  if (needsMmio) {
+    const mmioReadTypeIdx = types.length;
+    types.push(MMIO_READ_FUNC_TYPE);
+    imports.push(encodeFuncImport('env', 'mmioRead', mmioReadTypeIdx));
+    mmioReadFuncIdx = nextImportFuncIdx++;
+
+    const mmioWriteTypeIdx = types.length;
+    types.push(MMIO_WRITE_FUNC_TYPE);
+    imports.push(encodeFuncImport('env', 'mmioWrite', mmioWriteTypeIdx));
+    mmioWriteFuncIdx = nextImportFuncIdx++;
+  }
+
+  const importIndices: WasmBatchImportIndices = {
+    onWarnFuncIdx,
+    mmioReadFuncIdx,
+    mmioWriteFuncIdx,
+  };
+
   const seenPcs = new Set<number>();
   const funcTypeIndices: Uint8Array[] = [];
   const elemSegments: Uint8Array[] = [];
@@ -1299,18 +1815,12 @@ export function emitWasmRegionBatch(
     }
     seenPcs.add(pc);
     funcTypeIndices.push(new Uint8Array([0]));
-    elemSegments.push(encodeActiveElemSegment(pc, [i]));
-    bodies.push(emitRegionBody(item, options.useTailCalls));
+    elemSegments.push(encodeActiveElemSegment(pc, [nextImportFuncIdx + i]));
+    bodies.push(emitRegionBody(item, options.useTailCalls, importIndices));
   }
 
-  const typeSec = encodeSection(WasmSectionId.TYPE, encodeVec([REGION_FUNC_TYPE]));
-  const importSec = encodeSection(
-    WasmSectionId.IMPORT,
-    encodeVec([
-      encodeMemoryImport('env', 'mem', INITIAL_WASM_PAGES, MAX_WASM_PAGES, options.isSharedMemory),
-      encodeTableImport('env', 'tbl', MAX_ROM_WORDS),
-    ]),
-  );
+  const typeSec = encodeSection(WasmSectionId.TYPE, encodeVec(types));
+  const importSec = encodeSection(WasmSectionId.IMPORT, encodeVec(imports));
   const funcSec = encodeSection(WasmSectionId.FUNCTION, encodeVec(funcTypeIndices));
   const elemSec = encodeSection(WasmSectionId.ELEMENT, encodeVec(elemSegments));
   const codeSec = encodeSection(WasmSectionId.CODE, encodeVec(bodies));

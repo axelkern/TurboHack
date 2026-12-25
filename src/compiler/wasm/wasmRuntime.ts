@@ -1,7 +1,8 @@
 /**
  * Purpose: Step 2 WebAssembly Recompiler runtime managing a 32,768-slot `WebAssembly.Table`,
  * batched multi-region WASM module compilation, tail-call / loop-dispatcher execution over
- * zero-copy `WebAssembly.Memory`, guard/PIC specialization, and exact-cycle Interpreter tail handoff.
+ * zero-copy `WebAssembly.Memory`, `Ignore`/`Warn`/`Stop` safety parity, modular MMIO plugin
+ * dispatch, guard/PIC specialization, and exact-cycle Interpreter tail handoff.
  * Public API: WasmJitRuntime, WasmJitRuntimeOptions.
  * Usage: const wasm = new WasmJitRuntime(views, cpu, wasmMemory); wasm.onRomLoaded(len); wasm.runCycles(budget);
  */
@@ -10,6 +11,7 @@ import { isPasteActive } from '../../engine/memory/controlProtocol.js';
 import {
   CpuFeatureFlag,
   CtrlIndex,
+  ErrorCode,
   IllegalAccessMode,
   JIT_LOG_MAX_ENTRIES,
   JitLogHeaderIndex,
@@ -18,14 +20,23 @@ import {
   TelemetryFlag,
   WASM_SCRATCH_INT32_LEN,
   WASM_SCRATCH_OFFSET,
+  type ErrorCodeValue,
+  type IllegalAccessModeValue,
   type SharedMemoryViews,
 } from '../../engine/memory/memoryLayout.js';
+import { recordWarningEvent } from '../../engine/memory/warningLog.js';
+import type { MmioBus } from '../../engine/plugins/mmioBus.js';
+import { MMIO_UNMAPPED, MmioWriteResult } from '../../engine/plugins/types.js';
 import {
   DEFAULT_SAFEPOINT_POLL_CYCLES,
   MAX_SAFEPOINT_POLL_CYCLES,
   MIN_SAFEPOINT_POLL_CYCLES,
 } from '../../engine/runtime/pacing.js';
-import type { HackInterpreter, StepRunResult } from '../../platforms/hack/interpreter.js';
+import type {
+  HackInterpreter,
+  InterpreterFault,
+  StepRunResult,
+} from '../../platforms/hack/interpreter.js';
 import {
   analyzeRom,
   type RegionPlanOptions,
@@ -62,9 +73,10 @@ import {
 } from './wasmEmitter.js';
 import { detectWasmCapabilities } from './wasmEncoder.js';
 
-/** Optional runtime configuration flags for `WasmJitRuntime` (primarily for testing). */
+/** Optional runtime configuration flags for `WasmJitRuntime` (testing & plugin dispatch). */
 export interface WasmJitRuntimeOptions {
   readonly forceDisableTailCalls?: boolean;
+  readonly mmioBus?: MmioBus | null;
 }
 
 type WasmDispatchFn = (pc: number, a: number, d: number, budget: number) => number;
@@ -86,6 +98,9 @@ const SCRATCH_SOURCE_PC = 2;
 const SCRATCH_A = 3;
 const SCRATCH_D = 4;
 const SCRATCH_BUDGET = 5;
+const SCRATCH_FAULT_CODE = 6;
+const SCRATCH_FAULT_ADDR = 7;
+const SCRATCH_WARNINGS = 8;
 
 let cachedMissStubFn: WebAssembly.ExportValue | null = null;
 const cachedDispatchModules = new Map<string, WebAssembly.Module>();
@@ -162,8 +177,8 @@ interface CompiledCandidate {
 }
 
 /**
- * Dynamic WebAssembly recompilation engine executing Stage 1 (`Ignore` mode) regions over
- * zero-copy `WebAssembly.Memory` and synchronizing transparently with `HackInterpreter`.
+ * Dynamic WebAssembly recompilation engine executing `Ignore`, `Warn`, `Stop`, and MMIO-plugin
+ * regions over zero-copy `WebAssembly.Memory` and synchronizing transparently with `HackInterpreter`.
  */
 export class WasmJitRuntime {
   private readonly views: SharedMemoryViews;
@@ -178,6 +193,10 @@ export class WasmJitRuntime {
   private readonly exactSafetyMargin: number;
   private safepointPollCycles = DEFAULT_SAFEPOINT_POLL_CYCLES;
   private analysis: RomStaticAnalysis | null = null;
+  private mmioBus: MmioBus | null = null;
+  private readonly onWarnCallback: (code: number, pc: number, addr: number) => void;
+  private readonly mmioReadCallback: (addr: number) => number;
+  private readonly mmioWriteCallback: (addr: number, val: number) => number;
 
   jitCyclesExecuted = 0n;
   interpreterFallbackCycles = 0n;
@@ -208,7 +227,33 @@ export class WasmJitRuntime {
     this.useTailCalls = !runtimeOptions?.forceDisableTailCalls && detectWasmCapabilities().tailCall;
     this.scratch = new Int32Array(views.buffer, WASM_SCRATCH_OFFSET, WASM_SCRATCH_INT32_LEN);
     this.planOptions = planOptions;
+    this.mmioBus = runtimeOptions?.mmioBus ?? null;
     this.exactSafetyMargin = computeExactSafetyMargin(planOptions);
+    this.onWarnCallback = (code: number, pc: number, addr: number): void => {
+      recordWarningEvent(this.views, code as ErrorCodeValue, pc, addr);
+    };
+    this.mmioReadCallback = (addr: number): number => this.mmioBus?.readFast(addr) ?? MMIO_UNMAPPED;
+    this.mmioWriteCallback = (addr: number, val: number): number =>
+      this.mmioBus?.writeFast(addr, val) ?? MmioWriteResult.UNMAPPED;
+  }
+
+  /** Attaches or detaches the live MMIO plugin dispatch bus. */
+  setMmioBus(bus: MmioBus | null): void {
+    this.mmioBus = bus;
+    this.onPluginsConfigChanged();
+  }
+
+  /** Evicts plugin-enabled WASM caches so live plugin changes take effect immediately. */
+  onPluginsConfigChanged(): void {
+    for (const [key, cache] of this.caches) {
+      if (cache.profile.pluginsEnabled) {
+        this.caches.delete(key);
+      }
+    }
+    if (this.analysis) {
+      const activeCache = this.caches.get(compileProfileKey(this.getActiveProfile()));
+      this.views.status[StatusIndex.COMPILED_ROM_WORDS] = activeCache?.compiledWords ?? 0;
+    }
   }
 
   /** Returns `true` when tail-call chaining (`return_call_indirect`) is active. */
@@ -255,21 +300,22 @@ export class WasmJitRuntime {
   }
 
   /**
-   * Reads current runtime settings to form the active Stage 1 `CompileProfile`
-   * (always `IllegalAccessMode.IGNORE`, `pluginsEnabled = false`).
+   * Reads current runtime settings to form the active `CompileProfile`.
    */
   getActiveProfile(): CompileProfile {
     const ctrl = this.views.ctrl;
+    const illegalAccessMode = (ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] ??
+      IllegalAccessMode.IGNORE) as IllegalAccessModeValue;
     const telemetry = ctrl[CtrlIndex.TELEMETRY_FLAGS] ?? 0;
     const features = ctrl[CtrlIndex.CPU_FEATURE_FLAGS] ?? 0;
     return makeCompileProfile(
-      IllegalAccessMode.IGNORE,
+      illegalAccessMode,
       (telemetry & TelemetryFlag.COUNT_VRAM_WRITES) !== 0,
       (features & CpuFeatureFlag.HARDWARE_ALU) !== 0,
       this.views.isShared,
       (features & CpuFeatureFlag.DISABLE_SPECULATIVE_GUARDS) === 0,
       (features & CpuFeatureFlag.ALLOW_HIGH_BIT_JUMP) !== 0,
-      false,
+      this.mmioBus?.isActive() ?? false,
     );
   }
 
@@ -419,6 +465,7 @@ export class WasmJitRuntime {
       let pc = this.cpu.regPc & 0x7fff;
 
       scratch[SCRATCH_VRAM_WRITES] = 0;
+      scratch[SCRATCH_WARNINGS] = 0;
       scratch[SCRATCH_FAST_HALT] = allowFastHalt && !exactBudget ? 1 : 0;
 
       while (remainingTotal > 0) {
@@ -471,6 +518,28 @@ export class WasmJitRuntime {
             );
             this.cpu.syncKeyboardRegister();
             return { cyclesExecuted: totalExecuted, fault: null, suspectHalt: true };
+          }
+          if (tag === WasmExitTag.FAULT) {
+            totalExecuted += this.commitStateDeltas(
+              a,
+              d,
+              nextPc,
+              status,
+              pendingCycles + (sliceBudget - remBudget),
+            );
+            const faultCode = ((scratch[SCRATCH_FAULT_CODE] ?? ErrorCode.NONE) ||
+              ErrorCode.ILLEGAL_PC) as ErrorCodeValue;
+            const fault: InterpreterFault = {
+              code: faultCode,
+              pc: this.cpu.regPc,
+              address: scratch[SCRATCH_FAULT_ADDR] ?? 0,
+            };
+            this.cpu.lastFault = fault;
+            status[StatusIndex.ERROR_CODE] = fault.code;
+            status[StatusIndex.ERROR_PC] = fault.pc;
+            status[StatusIndex.ERROR_ADDR] = fault.address;
+            this.cpu.syncKeyboardRegister();
+            return { cyclesExecuted: totalExecuted, fault };
           }
           if (tag === WasmExitTag.COMPILE_MISS) {
             pc = nextPc;
@@ -525,7 +594,7 @@ export class WasmJitRuntime {
     a: number,
     d: number,
     pc: number,
-    _status: Int32Array,
+    status: Int32Array,
     ran: number,
   ): number {
     this.cpu.regA = a;
@@ -539,6 +608,13 @@ export class WasmJitRuntime {
     if (vramDelta > 0) {
       this.cpu.vramWrites += BigInt(vramDelta);
       this.scratch[SCRATCH_VRAM_WRITES] = 0;
+    }
+    const warnDelta = this.scratch[SCRATCH_WARNINGS] ?? 0;
+    if (warnDelta > 0) {
+      this.cpu.warningCount += warnDelta;
+      status[StatusIndex.WARNING_COUNT] =
+        this.cpu.warningCount >= 0x7fffffff ? 0x7fffffff : this.cpu.warningCount;
+      this.scratch[SCRATCH_WARNINGS] = 0;
     }
     return ran;
   }
@@ -590,9 +666,15 @@ export class WasmJitRuntime {
       useTailCalls: this.useTailCalls,
     });
     const mod = new WebAssembly.Module(binary as BufferSource);
-    new WebAssembly.Instance(mod, {
-      env: { mem: this.wasmMemory, tbl: cache.table },
-    });
+    const env: WebAssembly.ModuleImports = { mem: this.wasmMemory, tbl: cache.table };
+    if (cache.profile.illegalAccessMode === IllegalAccessMode.WARN) {
+      env.onWarn = this.onWarnCallback;
+    }
+    if (cache.profile.pluginsEnabled) {
+      env.mmioRead = this.mmioReadCallback;
+      env.mmioWrite = this.mmioWriteCallback;
+    }
+    new WebAssembly.Instance(mod, { env });
   }
 
   private registerCompiledMeta(
@@ -1179,13 +1261,13 @@ export class WasmJitRuntime {
       );
       const safeProfile = profile.speculativeGuards
         ? makeCompileProfile(
-            IllegalAccessMode.IGNORE,
+            profile.illegalAccessMode,
             profile.countVramWrites,
             profile.hardwareAlu,
             profile.isShared,
             false,
             profile.allowHighBitJump,
-            false,
+            profile.pluginsEnabled,
           )
         : profile;
       try {

@@ -13,12 +13,18 @@ import type { StructuredRegion } from '../../src/compiler/structurer/structuredI
 import { enqueuePasteSlice } from '../../src/engine/memory/controlProtocol.js';
 import {
   attachMemoryViews,
+  CpuFeatureFlag,
   createSharedMemory,
   CtrlIndex,
+  ErrorCode,
   IllegalAccessMode,
   TelemetryFlag,
   type SharedMemoryViews,
 } from '../../src/engine/memory/memoryLayout.js';
+import { readWarningLog } from '../../src/engine/memory/warningLog.js';
+import { MmioBus } from '../../src/engine/plugins/mmioBus.js';
+import { RtcPlugin } from '../../src/engine/plugins/rtcPlugin.js';
+import { RngPlugin } from '../../src/engine/plugins/rngPlugin.js';
 import { assembleHackAsm } from '../../src/platforms/hack/assembler.js';
 import { HackInterpreter } from '../../src/platforms/hack/interpreter.js';
 
@@ -845,5 +851,229 @@ describe('WasmJitRuntime', () => {
         { isSharedMemory: false, useTailCalls: false },
       ),
     ).toThrow(RangeError);
+  });
+
+  it('keeps Ignore + plugins-off WASM modules free of imported functions', () => {
+    const profile = makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+    );
+    const dummy: StructuredRegion = {
+      entryPc: 0,
+      needsEntryA: false,
+      needsEntryD: false,
+      writesA: false,
+      writesD: false,
+      hasLoop: false,
+      coveredPcs: [0],
+      body: { kind: 'Exit', target: { kind: 'Direct', nextPc: 0 } },
+    };
+    const bytes = emitWasmRegionBatch([{ entryPc: 0, structured: dummy, profile }], {
+      isSharedMemory: false,
+      useTailCalls: true,
+    });
+    const mod = new WebAssembly.Module(bytes as BufferSource);
+    const importedFuncs = WebAssembly.Module.imports(mod).filter((imp) => imp.kind === 'function');
+    expect(importedFuncs).toEqual([]);
+  });
+
+  it('executes Warn mode directly in WASM with exact counts and deduplicated Warning Log', () => {
+    const rom = assembleHackAsm(
+      `
+      @25000
+      D=M
+      @24576
+      M=D
+      @R0
+      A=M
+      D=M
+      @R1
+      A=M
+      M=D
+      @32767
+      A=!A
+      @NEXT
+      0;JMP
+      (NEXT)
+      @0
+      0;JMP
+      `,
+      'wasm-warn-suite',
+    );
+    // Inject an illegal opcode (0xE000 with c1..c6 = 0b000000 -> wait, use 0xE000 which is illegal).
+    const instructions = rom.instructions.slice();
+    instructions[instructions.length - 1] = 0xe000;
+
+    for (const allowHighBitJump of [false, true] as const) {
+      const refAlloc = createSharedMemory(false);
+      const refViews = attachMemoryViews(refAlloc.buffer, false);
+      const wasmAlloc = createSharedMemory(false);
+      const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+      if (!wasmAlloc.wasmMemory) throw new Error('expected wasmMemory');
+
+      const features = allowHighBitJump ? CpuFeatureFlag.ALLOW_HIGH_BIT_JUMP : 0;
+      for (const v of [refViews, wasmViews]) {
+        v.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.WARN;
+        v.ctrl[CtrlIndex.CPU_FEATURE_FLAGS] = features;
+        v.ram[0] = 26000; // dynamic OOB read
+        v.ram[1] = 27000; // dynamic OOB write
+      }
+      const refCpu = new HackInterpreter(refViews);
+      const wasmCpu = new HackInterpreter(wasmViews);
+      const wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
+      refCpu.loadRom(instructions);
+      wasmCpu.loadRom(instructions);
+      wasmJit.onRomLoaded(instructions.length);
+
+      const refRes = refCpu.runCycles(500, false);
+      const wasmRes = wasmJit.runCycles(500, false);
+      expect(wasmRes.fault).toBeNull();
+      expect(wasmRes.cyclesExecuted).toBe(refRes.cyclesExecuted);
+      expect(wasmJit.jitCyclesExecuted).toBeGreaterThan(0n);
+      expect(wasmCpu.warningCount).toBe(refCpu.warningCount);
+      expect(wasmCpu.warningCount).toBeGreaterThan(0);
+      expect(readWarningLog(wasmViews).entries).toEqual(readWarningLog(refViews).entries);
+      assertMatches(refCpu, wasmCpu, `wasm-warn allow=${allowHighBitJump}`);
+    }
+  });
+
+  it('executes Stop mode faults directly in WASM and flushes promoted loop locals before trapping', () => {
+    const rom = assembleHackAsm(
+      `
+      @R2
+      M=0
+      (LOOP)
+      @R2
+      MD=M+1
+      @5
+      D=D-A
+      @TRAP
+      D;JEQ
+      @LOOP
+      0;JMP
+      (TRAP)
+      @25000
+      D=M
+      `,
+      'wasm-stop-promoted-flush',
+    );
+    const refAlloc = createSharedMemory(false);
+    const refViews = attachMemoryViews(refAlloc.buffer, false);
+    const wasmAlloc = createSharedMemory(false);
+    const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+    if (!wasmAlloc.wasmMemory) throw new Error('expected wasmMemory');
+
+    for (const v of [refViews, wasmViews]) {
+      v.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.STOP;
+    }
+    const refCpu = new HackInterpreter(refViews);
+    const wasmCpu = new HackInterpreter(wasmViews);
+    const wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory);
+    refCpu.loadRom(rom.instructions);
+    wasmCpu.loadRom(rom.instructions);
+    wasmJit.onRomLoaded(rom.instructions.length);
+
+    // Run non-exact (exactBudget = false) so the WASM module itself triggers FAULT.
+    const refRes = refCpu.runCycles(500, false);
+    const wasmRes = wasmJit.runCycles(500, false);
+    expect(refRes.fault?.code).toBe(ErrorCode.ILLEGAL_RAM_READ);
+    expect(wasmRes.fault).toEqual(refRes.fault);
+    expect(wasmRes.cyclesExecuted).toBe(refRes.cyclesExecuted);
+    expect(wasmJit.jitCyclesExecuted).toBeGreaterThan(0n);
+    expect(wasmViews.ram[2]).toBe(5);
+    assertMatches(refCpu, wasmCpu, 'wasm-stop-promoted-flush');
+  });
+
+  it('dispatches active RTC and RNG MMIO plugins directly from WASM and evicts cache on change', () => {
+    const fixedTime = Date.UTC(2026, 11, 25, 11, 30, 45, 678) + 0.123;
+    const makeBus = (): MmioBus => {
+      const bus = new MmioBus();
+      const rtc = new RtcPlugin(() => fixedTime);
+      rtc.configure({ timezone: 'utc', includeMicroseconds: true });
+      const rng = new RngPlugin((buf) => {
+        buf.fill(0x5a5a);
+      });
+      rng.configure({ seedMode: 'fixed', fixedSeed: 42 });
+      bus.setMounted([
+        { startAddr: 24600, endAddr: 24607, instance: rtc },
+        { startAddr: 24608, endAddr: 24615, instance: rng },
+      ]);
+      return bus;
+    };
+
+    const rom = assembleHackAsm(
+      `
+      @24600
+      D=M
+      @R0
+      M=D
+      @24605
+      D=M
+      @R1
+      M=D
+      @24608
+      D=M
+      @R2
+      M=D
+      @1234
+      D=A
+      @24612
+      M=D
+      @24612
+      D=M
+      @R3
+      M=D
+      (DONE)
+      @DONE
+      0;JMP
+      `,
+      'wasm-mmio-plugins',
+    );
+
+    for (const mode of [
+      IllegalAccessMode.IGNORE,
+      IllegalAccessMode.WARN,
+      IllegalAccessMode.STOP,
+    ] as const) {
+      const refBus = makeBus();
+      const wasmBus = makeBus();
+      const refAlloc = createSharedMemory(false);
+      const refViews = attachMemoryViews(refAlloc.buffer, false);
+      const wasmAlloc = createSharedMemory(false);
+      const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+      if (!wasmAlloc.wasmMemory) throw new Error('expected wasmMemory');
+
+      for (const v of [refViews, wasmViews]) {
+        v.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = mode;
+      }
+      const refCpu = new HackInterpreter(refViews, refBus);
+      const wasmCpu = new HackInterpreter(wasmViews, wasmBus);
+      const wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory, undefined, {
+        mmioBus: wasmBus,
+      });
+      refCpu.loadRom(rom.instructions);
+      wasmCpu.loadRom(rom.instructions);
+      wasmJit.onRomLoaded(rom.instructions.length);
+
+      const refRes = refCpu.runCycles(500, false);
+      const wasmRes = wasmJit.runCycles(500, false);
+      expect(wasmRes.fault).toBeNull();
+      expect(wasmRes.cyclesExecuted).toBe(refRes.cyclesExecuted);
+      expect(wasmJit.jitCyclesExecuted).toBeGreaterThan(0n);
+      expect(wasmViews.ram[0]).toBe(2026);
+      expect(wasmViews.ram[1]).toBe(45);
+      expect(wasmViews.ram[2]).toBe(0x5a5a);
+      assertMatches(refCpu, wasmCpu, `wasm-mmio mode=${mode}`);
+
+      // Verify cache eviction on live plugin reconfiguration.
+      expect(wasmJit.getCompiledWordCount()).toBeGreaterThan(0);
+      wasmJit.onPluginsConfigChanged();
+      expect(wasmJit.getCompiledWordCount()).toBe(0);
+    }
   });
 });

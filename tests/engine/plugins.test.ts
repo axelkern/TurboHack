@@ -1,12 +1,13 @@
 /**
  * Purpose: Comprehensive unit and differential tests for the MMIO plugin framework (`MmioBus`,
  * `registry`, `RtcPlugin`, `RngPlugin`), HaltDetector safety, Illegal Access enforcement for
- * unmapped/read-only/writable MMIO addresses, and live `Plugin Demo (RTC + RNG)` parity between
- * Interpreter and JS-JIT.
+ * unmapped/read-only/writable MMIO addresses, and live `Plugin Demo (RTC + RNG)` 3-way parity
+ * between Interpreter, JS-JIT, and WASM-JIT.
  */
 
 import { describe, expect, it } from 'vitest';
 import { JsJitRuntime } from '../../src/compiler/js/jsRuntime.js';
+import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
 import {
   readPluginConfigJson,
   writePluginConfigJson,
@@ -535,6 +536,26 @@ describe('Plugin CPU / JIT / HaltDetector integration', () => {
         const g = interpH.views.ram[i] ?? -1;
         expect(g).toBeGreaterThanOrEqual(0);
         expect(g).toBeLessThanOrEqual(15);
+      }
+
+      // 3-way WASM-JIT parity on the same Plugin Demo (RTC + RNG) workload.
+      const wasmAlloc = createSharedMemory(false);
+      if (wasmAlloc.wasmMemory) {
+        const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+        wasmViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = mode;
+        wasmViews.input[InputIndex.KBD_KEYCODE] = 32;
+        const wasmBus = makeFixedPluginsBus(fixedTime, 42).bus;
+        const wasmCpu = new HackInterpreter(wasmViews, wasmBus);
+        const wasmJit = new WasmJitRuntime(wasmViews, wasmCpu, wasmAlloc.wasmMemory, undefined, {
+          mmioBus: wasmBus,
+        });
+        wasmCpu.loadRom(rom.instructions);
+        wasmJit.onRomLoaded(rom.instructions.length);
+        expect(wasmJit.runCycles(250_000, true).fault).toBeNull();
+        expect(wasmCpu.warningCount).toBe(0);
+        expect(wasmCpu.cycles).toBe(interpH.cpu.cycles);
+        expect(wasmCpu.regPc).toBe(interpH.cpu.regPc);
+        expect(wasmViews.ram.subarray(0, 24576)).toEqual(interpH.views.ram.subarray(0, 24576));
       }
     }
   });

@@ -2,9 +2,9 @@
  * Purpose: Zero-dependency binary WebAssembly module encoder with LEB128 encoding, section
  * builders, control/memory/ALU opcode helpers, and cached runtime capability detection.
  * Public API: WasmValType, WasmSectionId, WasmOp, WasmCapabilities, WasmByteWriter,
- * WasmCodeWriter, encodeSection(), encodeFuncType(), encodeMemoryImport(), encodeTableImport(),
- * encodeFuncExport(), encodeActiveElemSegment(), encodeFunctionBody(), encodeWasmModule(),
- * detectWasmCapabilities(), isWasmJitSupported().
+ * WasmCodeWriter, encodeSection(), encodeFuncType(), encodeFuncImport(), encodeMemoryImport(),
+ * encodeTableImport(), encodeFuncExport(), encodeActiveElemSegment(), encodeFunctionBody(),
+ * encodeWasmModule(), detectWasmCapabilities(), isWasmJitSupported().
  * Usage: const bytes = encodeWasmModule([typeSec, funcSec, exportSec, codeSec]);
  */
 
@@ -307,6 +307,12 @@ export class WasmCodeWriter extends WasmByteWriter {
   }
 
   /** Emits tail-call `return_call_indirect typeIdx tableIdx`. */
+  /** Emits `call funcIdx`. */
+  call(funcIdx: number): void {
+    this.writeByte(WasmOp.CALL);
+    this.writeUleb128(funcIdx);
+  }
+
   returnCallIndirect(typeIdx: number, tableIdx = 0): void {
     this.writeByte(WasmOp.RETURN_CALL_INDIRECT);
     this.writeUleb128(typeIdx);
@@ -334,6 +340,16 @@ export function encodeFuncType(
   for (const p of params) w.writeByte(p);
   w.writeUleb128(results.length);
   for (const r of results) w.writeByte(r);
+  return w.toUint8Array();
+}
+
+/** Encodes a function import descriptor referencing `typeIdx`. */
+export function encodeFuncImport(mod: string, name: string, typeIdx: number): Uint8Array {
+  const w = new WasmByteWriter(mod.length + name.length + 10);
+  w.writeString(mod);
+  w.writeString(name);
+  w.writeByte(0x00); // func import kind
+  w.writeUleb128(typeIdx);
   return w.toUint8Array();
 }
 

@@ -316,12 +316,12 @@ Hack ROM (Uint16[32768])
 - **Active Paste Isolation**: Normal compiled code assumes no paste is active (zero check on `KBD` reads); while a clipboard paste is queued or streaming (`isPasteActive(views) === true`), execution falls back cleanly to exact single-step `HackInterpreter.runChecked()` so normal runs pay zero paste-queue overhead.
 - **Unified `max` / `sync` Compilation**: Because pacing uses the counted in-place safepoint budget inside `serviceSafepoint()`, changing target MHz or toggling unrestricted `max` mode never requires recompiling blocks.
 - **Step 1 JS Emitter (`src/compiler/js/`)**: Emits monomorphic `| 0` integer JS functions via `new Function`, orchestrated by a JS dispatcher loop inside the CPU Worker.
-- **Step 2 WASM Emitter — Stage 1 (`src/compiler/wasm/`)**:
-  - Zero-dependency internal binary WASM encoder (`wasmEncoder.ts`) emitting validated `.wasm` byte arrays directly in memory (`i32.load16_s`, `i32.store16`, `i32.extend16_s`, `br_table`, multi-value).
-  - Direct `StructuredRegion` lowering (`wasmEmitter.ts`) into batched multi-region modules using a register-passing `(pc, a, d, budget) -> (tagPc, a, d, remBudget)` ABI and `WASM_SCRATCH_*` shared scratch counters (`0x51000..0x51014`).
+- **Step 2 WASM Emitter (`src/compiler/wasm/`)**:
+  - Zero-dependency internal binary WASM encoder (`wasmEncoder.ts`) emitting validated `.wasm` byte arrays directly in memory (`i32.load16_s`, `i32.store16`, `i32.extend16_s`, `br_table`, multi-value, function imports & direct `call`).
+  - Direct `StructuredRegion` lowering (`wasmEmitter.ts`) into batched multi-region modules using a register-passing `(pc, a, d, budget) -> (tagPc, a, d, remBudget)` ABI and `WASM_SCRATCH_*` shared scratch counters (`0x51000..0x5102F`).
   - `WasmJitRuntime` (`wasmRuntime.ts`) owns a `WebAssembly.Table(32768)` with feature-detected `return_call_indirect` tail-call chaining (automatic `loop { call_indirect }` fallback), guard/PIC specialization, adaptive outer safepoints, paste fallback, and exact-cycle Interpreter tail handoff.
   - Uses **two-tier hot-working-set consolidation** (bounded primary consolidation + non-destructive secondary delta batches) to eliminate cross-instance dispatch overhead without resetting already-TurboFan-hot primary code.
-  - Stage 1 covers `Ignore` mode without active I/O plugins; `Warn`/`Stop` modes and active plugins fall back automatically to `JS JIT (Wasm fallback)`.
+  - Full parity with JS-JIT across `Ignore`, `Warn` (deduplicated Warning Log via optional `env.onWarn` import), `Stop` (exact pre-fault `WasmExitTag.FAULT` with promoted-loop & VRAM flush), and active modular I/O plugins (optional `env.mmioRead`/`env.mmioWrite` imports) — keeping `Ignore` + plugins-off modules free of any imported functions (0% overhead). Falls back to `JS JIT (Wasm fallback)` only if WebAssembly is unavailable.
 
 ---
 
@@ -433,11 +433,11 @@ TurboHack/
 
 ## 9. Roadmap
 
-TurboHack's core platform is shipped (`v0.4.x`): multi-threaded `SharedArrayBuffer` runtime with `postMessage` fallback, WebGL2 anti-moiré display and CRT presets, complete keyboard/paste suite, modular optional I/O plugins (`rtc`, `rng`), Statistics drawer and JIT Code Inspector, the optimizing SSA compiler with JS-JIT, and Stage 1 of the zero-dependency WASM-JIT backend (unified pure demand-driven compilation + two-tier hot-module consolidation).
+TurboHack's core platform is shipped (`v0.4.x`): multi-threaded `SharedArrayBuffer` runtime with `postMessage` fallback, WebGL2 anti-moiré display and CRT presets, complete keyboard/paste suite, modular optional I/O plugins (`rtc`, `rng`), Statistics drawer and JIT Code Inspector, the optimizing SSA compiler with JS-JIT, and the zero-dependency WASM-JIT backend (unified pure demand-driven compilation, two-tier hot-module consolidation, and full `Ignore`/`Warn`/`Stop` + I/O plugin parity).
 
 Planned next steps:
 
-- **WASM-JIT Stage 2:** Full `Warn`/`Stop` fault parity, active MMIO plugin dispatch inside WASM, and WAT/bytecode view in the JIT Code Inspector.
+- **WASM-JIT Stage 2 (Remaining):** Direct intra-module `return_call` optimization, WAT disassembly view in the JIT Code Inspector (`ASM + WAT` / `WASM (WAT)` + CLI `dump-jit --stage=wat`), and graduating `Wasm JIT` to default engine.
 - **Further SSA & Loop Optimizations:** Branchless if-conversion (`select`/`cmov`) in hot loops, branch-bias profiling and hot-trace splitting, and intra-region interval/induction analysis.
 - **Hybrid Zero-Overhead Debugger:** PC breakpoints (redirecting only the enclosing block to the Interpreter), exact cycle targets (`Run for/until cycle X`), live `A`/`D`/`PC`/`RAM` editing while paused, and symbolic `.asm` disassembly view.
 - **Two-Tier Profiler:** Full Interpreter Call-Tree, memory/heap/fragmentation, and KBD latency profiler with CSV heatmap export, plus low-overhead JIT PC-sampling at safepoints.
