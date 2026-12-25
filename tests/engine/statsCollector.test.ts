@@ -1130,4 +1130,137 @@ describe('StatsCollector', () => {
       expect(Math.abs(hz - 1_000_000)).toBeLessThan(100);
     }
   });
+
+  it('switches execution modes cleanly without old-mode leakage or double reset', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    // Active JS JIT run (mode 1): 1.0 s @ 1 GHz.
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 1,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    // User clicks Wasm JIT (mode 3) while running -> reset deferred until authoritative snapshot.
+    collector.onExecutionModeChange();
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(1_000_000_000n);
+
+    // In-flight JS JIT snapshot stays in old sinceChange (no leakage into new mode).
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 1,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_200_000_000n,
+        activeExecMs: 1_200,
+        statsEpoch: 1,
+      }),
+      1_200,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(1_200_000_000n);
+
+    // First authoritative Wasm JIT snapshot resets sinceChange once and keeps only Wasm delta.
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 3,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_700_000_000n,
+        activeExecMs: 1_700,
+        statsEpoch: 1,
+      }),
+      1_700,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(500_000_000n);
+    expect(collector.getSnapshot().scopes.sinceReset.cycles).toBe(1_700_000_000n);
+
+    // Subsequent Wasm JIT snapshot accumulates without a second reset.
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 3,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 2_300_000_000n,
+        activeExecMs: 2_200,
+        statsEpoch: 1,
+      }),
+      2_200,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(1_100_000_000n);
+    expect(collector.getSnapshot().scopes.sinceReset.cycles).toBe(2_300_000_000n);
+
+    // Pausing and switching mode resets sinceChange immediately, and resuming does not double-reset.
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 3,
+        actualRunState: ActualRunState.PAUSED,
+        cycles: 2_300_000_000n,
+        activeExecMs: 2_200,
+        statsEpoch: 1,
+      }),
+      2_250,
+      false,
+    );
+    collector.onExecutionModeChange();
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(0n);
+
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 1,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 2_600_000_000n,
+        activeExecMs: 2_500,
+        statsEpoch: 1,
+      }),
+      2_600,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.sinceChange.cycles).toBe(300_000_000n);
+  });
+
+  it('keeps getPeakFrequencyState identical to Since Reset and ROM scope peaks mid-second', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 3,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 3_000_000_000n,
+        activeExecMs: 1_200,
+        statsEpoch: 1,
+      }),
+      1_200,
+      false,
+    );
+    let view = collector.getSnapshot();
+    let peaks = collector.getPeakFrequencyState();
+    expect(peaks.peakSinceResetHz).toBe(view.scopes.sinceReset.peakHz);
+    expect(peaks.peakForRomHz).toBe(view.scopes.rom.peakHz);
+    expect(peaks.peakSinceResetHz).toBeGreaterThan(0);
+
+    // Mid-second burst pushes peak higher before the next 1 s bucket completes.
+    collector.onSnapshot(
+      makeSnap({
+        actualMode: 3,
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 4_800_000_000n,
+        activeExecMs: 1_450,
+        statsEpoch: 1,
+      }),
+      1_450,
+      false,
+    );
+    view = collector.getSnapshot();
+    peaks = collector.getPeakFrequencyState();
+    expect(peaks.peakSinceResetHz).toBe(view.scopes.sinceReset.peakHz);
+    expect(peaks.peakForRomHz).toBe(view.scopes.rom.peakHz);
+  });
 });

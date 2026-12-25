@@ -798,7 +798,7 @@ function runSabLoop(): void {
       isAnyJitMode(effectiveMode) ? 2_000_000 : 100_000,
     );
 
-    const allowFastHalt = isJitActive && haltDetector.isHaltDetectionActive(views);
+    const allowFastHalt = haltDetector.isHaltDetectionActive(views);
     const telemetryBeforeSlice = Atomics.load(ctrl, CtrlIndex.TELEMETRY_FLAGS);
     const shouldTimeExec =
       isJitActive ||
@@ -810,7 +810,7 @@ function runSabLoop(): void {
         ? wasmJit.runCycles(sliceCycles, false, allowFastHalt)
         : isJsJitActive && jit
           ? jit.runCycles(sliceCycles, false, allowFastHalt)
-          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
+          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER, allowFastHalt);
     const execEndMs = shouldTimeExec ? performance.now() : 0;
     if (
       !result.fault &&
@@ -1054,14 +1054,14 @@ function runFallbackTick(): void {
       performance.now(),
       isAnyJitMode(effectiveMode) ? 2_000_000 : 100_000,
     );
-    const allowFastHalt = isJitActive && haltDetector.isHaltDetectionActive(views);
+    const allowFastHalt = haltDetector.isHaltDetectionActive(views);
     const execStartMs = performance.now();
     const result =
       isWasmActive && wasmJit
         ? wasmJit.runCycles(sliceCycles, false, allowFastHalt)
         : isJsJitActive && jit
           ? jit.runCycles(sliceCycles, false, allowFastHalt)
-          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER);
+          : cpu.runCycles(sliceCycles, effectiveMode === ExecutionMode.PROFILER, allowFastHalt);
     const execEndMs = performance.now();
     const sliceExecMs = Math.max(0, execEndMs - execStartMs);
     activeExecMs += sliceExecMs;

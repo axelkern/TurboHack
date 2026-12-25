@@ -303,6 +303,9 @@ export class TurboHackApp {
   private lastPacedStatus: PacedSpeedStatus = 'max';
   private dragDepth = 0;
   private lastActualRunState: number = ActualRunState.PAUSED;
+  private lastActualMode = -1;
+  private lastPeakSinceResetHz = 0;
+  private lastPeakForRomHz = 0;
   private lastHostClockSeq = 0;
   private lastAnnouncedFaultKey = '';
   private lastShownKeyCode = -1;
@@ -490,6 +493,8 @@ export class TurboHackApp {
         this.host?.pause();
       } else {
         this.statsCollector.onResume();
+        this.statsPanel?.clearFreqUnits(['sinceChange']);
+        this.statsPanel?.render(false);
         this.host?.start();
       }
       this.focusScreenKeyboard();
@@ -1033,7 +1038,11 @@ export class TurboHackApp {
 
     this.executionModeSelect.addEventListener('change', () => {
       const mode = Number.parseInt(this.executionModeSelect.value, 10) as ExecutionModeValue;
-      this.statsCollector.onSpeedOrModeChange();
+      this.statsCollector.onExecutionModeChange();
+      this.statsPanel?.clearFreqUnits(['sinceChange']);
+      if (!this.isRunning) {
+        this.statsPanel?.render(false);
+      }
       this.host?.setExecutionMode(mode);
       this.persistSettingsIfOptedIn();
     });
@@ -1418,6 +1427,8 @@ export class TurboHackApp {
     this.lastPacedStatus = this.isSpeedMax ? 'max' : 'on-target';
     if (!this.applyingSettings) {
       this.statsCollector.onSpeedOrModeChange();
+      this.statsPanel?.clearFreqUnits(['sinceChange']);
+      this.statsPanel?.render(false);
     }
     this.host?.setTargetSpeedHz(targetHz);
     if (this.isRunning) {
@@ -1946,6 +1957,8 @@ export class TurboHackApp {
     this.statsPanel?.setRomName(rom.name);
     this.lastSpeedUnit = null;
     this.lastLiveSpeedSeq = -1;
+    this.lastPeakSinceResetHz = 0;
+    this.lastPeakForRomHz = 0;
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
     this.statsPanel?.render();
@@ -1971,23 +1984,42 @@ export class TurboHackApp {
     const isPaced = !this.isSpeedMax;
     const targetHz = isPaced ? mhzToTargetHz(this.lastNumericSpeedMhz) : 0;
     const prevRunState = this.lastActualRunState;
+    const prevActualMode = this.lastActualMode;
+    this.lastActualMode = snap.actualMode;
+    const modeChanged = prevActualMode !== -1 && snap.actualMode !== prevActualMode;
+    if (modeChanged) {
+      this.statsPanel?.clearFreqUnits(['sinceChange']);
+    }
     const cyclesChangedWhileStopped = !this.isRunning && snap.cycles !== this.lastCycles;
     const hostClockUpdated = snap.hostClockSeq !== this.lastHostClockSeq;
     this.lastHostClockSeq = snap.hostClockSeq;
     const bucketDone = this.statsCollector.onSnapshot(snap, performance.now(), isPaced);
     const liveSpeed = this.statsCollector.getLiveSlidingSpeed();
-    const liveSpeedChanged = liveSpeed.seq !== this.lastLiveSpeedSeq;
-    if ((bucketDone || liveSpeedChanged) && this.speedTooltipActive) {
+    const liveSpeedActive =
+      this.isRunning && snap.actualRunState !== ActualRunState.WAITING_KBD && liveSpeed.hz > 0;
+    const liveSpeedChanged = liveSpeedActive && liveSpeed.seq !== this.lastLiveSpeedSeq;
+    const peakState = this.statsCollector.getPeakFrequencyState();
+    const peakChanged =
+      peakState.peakSinceResetHz !== this.lastPeakSinceResetHz ||
+      peakState.peakForRomHz !== this.lastPeakForRomHz;
+    if (peakChanged) {
+      this.lastPeakSinceResetHz = peakState.peakSinceResetHz;
+      this.lastPeakForRomHz = peakState.peakForRomHz;
+    }
+    if ((bucketDone || liveSpeedChanged || peakChanged) && this.speedTooltipActive) {
       this.updateSpeedTooltip();
     }
-    if (
-      (bucketDone ||
+    if (this.statsPanel?.isVisible()) {
+      const needFullRender =
+        bucketDone ||
         snap.actualRunState !== prevRunState ||
         hostClockUpdated ||
-        cyclesChangedWhileStopped) &&
-      this.statsPanel?.isVisible()
-    ) {
-      this.statsPanel.render();
+        cyclesChangedWhileStopped;
+      if (needFullRender) {
+        this.statsPanel.render(true);
+      } else if (liveSpeedChanged || peakChanged || modeChanged) {
+        this.statsPanel.render(false);
+      }
     }
 
     if (!this.isRunning || snap.actualRunState === ActualRunState.WAITING_KBD) {
@@ -2120,6 +2152,8 @@ export class TurboHackApp {
   private resetPeakSinceReset(): void {
     this.lastSpeedUnit = null;
     this.lastLiveSpeedSeq = -1;
+    this.lastPeakSinceResetHz = 0;
+    this.statsPanel?.clearFreqUnits(['sinceChange', 'sinceReset']);
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
   }

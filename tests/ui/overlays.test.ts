@@ -12,6 +12,8 @@ import {
   ExecutionMode,
   HostClockFlag,
 } from '../../src/engine/memory/memoryLayout.js';
+import type { StatsScopeSummary } from '../../src/engine/runtime/statsCollector.js';
+import { formatStatsCellValue } from '../../src/ui/statsPanel.js';
 import {
   classifyPacedSpeed,
   formatCompiledCoverageTooltip,
@@ -253,6 +255,36 @@ describe('overlay formatters', () => {
     );
     expect(formatCompiledCoverageTooltip(150, 100)).toBe(
       '100 / 100 ROM words compiled on demand as executed (unreached cold code is not precompiled)',
+    );
+  });
+
+  it('formats Stats table peakHz cells identically to Status Bar formatPeakFrequency', () => {
+    const stickyMhz = (_key: string, hz: number): string => formatFrequencyWithUnit(hz, 'MHz');
+    const makeSummary = (peakHz: number): StatsScopeSummary => ({
+      effectiveHz: 0,
+      peakHz,
+      hostClockHz: 0,
+      hostClockLowConfidence: false,
+      hostClockRatioMilli: 0,
+      hostCyclesPerGuest: 0,
+      cycles: 0n,
+      activeExecMs: 0,
+      throttledSleepMs: 0,
+      kbdIdleMs: 0,
+      runTimeMs: 1_000,
+      isMaxMode: true,
+    });
+
+    expect(formatStatsCellValue('peakHz', 'last1s', makeSummary(950_000_000), stickyMhz)).toBe('—');
+    expect(formatStatsCellValue('peakHz', 'sinceReset', makeSummary(0), stickyMhz)).toBe('—');
+    expect(formatStatsCellValue('peakHz', 'sinceReset', makeSummary(950_000_000), stickyMhz)).toBe(
+      formatPeakFrequency(950_000_000),
+    );
+    expect(
+      formatStatsCellValue('peakHz', 'sinceReset', makeSummary(1_050_000_000), stickyMhz),
+    ).toBe(formatPeakFrequency(1_050_000_000));
+    expect(formatStatsCellValue('peakHz', 'rom', makeSummary(1_050_000_000), stickyMhz)).toBe(
+      '1.05 GHz',
     );
   });
 });

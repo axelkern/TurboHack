@@ -2,7 +2,7 @@
  * Purpose: Resizable Statistics drawer controller managing Bottom/Right dock toggle, accessible
  * splitter drag/keyboard resize, 6/7-column unified KPI + Time Breakdown table diffing, CSV copy,
  * Manual scope reset, and 1 Hz parked-state UI refresh with 3 synchronized Task-Manager charts.
- * Public API: StatsDockSide, StatsPanelLayoutPrefs, StatsPanelController.
+ * Public API: StatsDockSide, StatsPanelLayoutPrefs, StatsPanelOptions, StatsRowId, formatStatsCellValue, StatsPanelController.
  * Usage: const panel = new StatsPanelController({ collector, onVisibilityChange, ... });
  */
 
@@ -21,6 +21,7 @@ import {
   formatExactCycleCount,
   formatFrequency,
   formatFrequencyWithUnit,
+  formatPeakFrequency,
   resolveStableFrequencyUnit,
   type FrequencyUnit,
 } from './overlays.js';
@@ -57,7 +58,8 @@ const ALL_COLUMNS: readonly StatsScopeId[] = [
   'manual',
 ];
 
-type StatsRowId =
+/** Row identifiers rendered in the unified Statistics table. */
+export type StatsRowId =
   | 'effectiveHz'
   | 'peakHz'
   | 'hostClock'
@@ -97,7 +99,8 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val)));
 }
 
-function formatCellValue(
+/** Formats a single Statistics table cell; `peakHz` matches the Status Bar via `formatPeakFrequency`. */
+export function formatStatsCellValue(
   row: StatsRowId,
   col: StatsScopeId,
   s: StatsScopeSummary,
@@ -110,7 +113,7 @@ function formatCellValue(
       return '—';
     case 'peakHz':
       if (col === 'last1s') return '—';
-      return s.peakHz > 0 ? formatStableHz(`${row}:${col}`, s.peakHz) : '—';
+      return formatPeakFrequency(s.peakHz);
     case 'hostClock': {
       if (!(s.hostClockHz > 0)) return '—';
       const suffix = s.hostClockLowConfidence ? ' (?)' : '';
@@ -302,6 +305,19 @@ export class StatsPanelController {
     this.freqUnits.clear();
   }
 
+  /** Clears sticky frequency unit hysteresis for all scopes or only the specified scopes. */
+  clearFreqUnits(scopes?: readonly StatsScopeId[]): void {
+    if (!scopes) {
+      this.freqUnits.clear();
+      return;
+    }
+    for (const scope of scopes) {
+      for (const row of ALL_ROWS) {
+        this.freqUnits.delete(`${row}:${scope}`);
+      }
+    }
+  }
+
   /** Shows or hides the Statistics drawer, toggling host-clock probing and chart history. */
   setVisible(visible: boolean): void {
     if (this.visible === visible) return;
@@ -332,8 +348,8 @@ export class StatsPanelController {
     }
   }
 
-  /** Diffs and updates every KPI cell and redraws all 3 synchronized charts. */
-  render(): void {
+  /** Diffs and updates every KPI cell and optionally redraws all 3 synchronized charts. */
+  render(redrawCharts = true): void {
     if (!this.visible) return;
     const view = this.opts.collector.getSnapshot();
     const isHeld = view.chartAutoFrozen;
@@ -359,7 +375,7 @@ export class StatsPanelController {
         const cell = this.cells.get(`${row}:${col}`);
         if (!cell) continue;
         const summary = view.scopes[col];
-        const text = formatCellValue(row, col, summary, formatStableHz);
+        const text = formatStatsCellValue(row, col, summary, formatStableHz);
         setCell(cell, text, formatCellTooltip(row, col, summary, view));
         const isHostRow = row === 'hostClock' || row === 'hostPerGuest';
         const showHeld = text !== '—' && (isHeld || (isHostRow && !view.hostClockLive));
@@ -385,7 +401,9 @@ export class StatsPanelController {
       this.badgeEl.classList.remove('is-frozen');
     }
 
-    this.charts.render(view);
+    if (redrawCharts) {
+      this.charts.render(view);
+    }
   }
 
   private indexTableElements(): void {
@@ -478,6 +496,7 @@ export class StatsPanelController {
     });
     this.resetManualBtn.addEventListener('click', () => {
       this.opts.collector.resetManual();
+      this.clearFreqUnits(['manual']);
       this.render();
       this.opts.onAnnounce('Reset Manual statistics column.');
     });

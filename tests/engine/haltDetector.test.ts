@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { JsJitRuntime } from '../../src/compiler/js/jsRuntime.js';
+import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
 import { clearPasteFifo, enqueuePasteSlice } from '../../src/engine/memory/controlProtocol.js';
 import {
   attachMemoryViews,
@@ -888,4 +889,138 @@ describe('haltDetector', () => {
     expect(det3.maybeDetectHalt(prog3.views, prog3.cpu, 253)?.halted).toBe(true);
     expect(det3.getProbeCount()).toBe(2);
   });
+
+  it('halts on the exact same cycle across Interpreter, JS-JIT, WASM-JIT, and mid-run switches', () => {
+    const runWithEngine = (
+      instructions: Uint16Array,
+      engine: 'interp' | 'js' | 'wasm' | 'wasm-to-interp' | 'interp-to-wasm',
+      switchAfterCycles = 0,
+    ): {
+      cycles: bigint;
+      pc: number;
+      a: number;
+      d: number;
+      suspectHalt: boolean;
+      halted: boolean;
+    } => {
+      const alloc = createSharedMemory(false);
+      const views = attachMemoryViews(alloc.buffer, alloc.isShared);
+      views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.IGNORE;
+      views.ctrl[CtrlIndex.CPU_FEATURE_FLAGS] =
+        CpuFeatureFlag.DETECT_HALT | CpuFeatureFlag.SMART_KBD_IDLE;
+      const cpu = new HackInterpreter(views);
+      const jit = new JsJitRuntime(views, cpu);
+      const wasm = alloc.wasmMemory ? new WasmJitRuntime(views, cpu, alloc.wasmMemory) : null;
+      cpu.loadRom(instructions);
+      jit.onRomLoaded(instructions.length);
+      wasm?.onRomLoaded(instructions.length);
+
+      let suspectHalt = false;
+      if (engine === 'interp') {
+        suspectHalt = cpu.runCycles(200_000_000, false, true).suspectHalt === true;
+      } else if (engine === 'js') {
+        suspectHalt = jit.runCycles(200_000_000, false, true).suspectHalt === true;
+      } else if (engine === 'wasm' && wasm) {
+        suspectHalt = wasm.runCycles(200_000_000, false, true).suspectHalt === true;
+      } else if (engine === 'wasm-to-interp' && wasm) {
+        const first = wasm.runCycles(switchAfterCycles, false, true);
+        suspectHalt =
+          first.suspectHalt === true ||
+          cpu.runCycles(200_000_000, false, true).suspectHalt === true;
+      } else if (engine === 'interp-to-wasm' && wasm) {
+        const first = cpu.runCycles(switchAfterCycles, false, true);
+        suspectHalt =
+          first.suspectHalt === true ||
+          wasm.runCycles(200_000_000, false, true).suspectHalt === true;
+      }
+
+      const probe = probeHaltLoop(views, cpu.romLength, cpu.regA, cpu.regD, cpu.regPc);
+      return {
+        cycles: cpu.cycles,
+        pc: cpu.regPc,
+        a: cpu.regA,
+        d: cpu.regD,
+        suspectHalt,
+        halted: probe.halted,
+      };
+    };
+
+    const oneInstr = assembleHackAsm(`
+      @7
+      D=A
+      @HALT
+      (HALT)
+      0;JMP
+    `).instructions;
+    const twoInstr = assembleHackAsm(`
+      @10
+      D=A
+      (LOOP)
+      D=D-1
+      @LOOP
+      D;JGT
+      (HALT)
+      @HALT
+      0;JMP
+    `).instructions;
+    const jackHalt = assembleHackAsm(`
+      @8
+      D=A
+      (WORK)
+      D=D-1
+      @WORK
+      D;JGT
+      @256
+      D=A
+      @SP
+      M=D
+      (SYS_HALT)
+      @SP
+      A=M
+      M=0
+      @SP
+      M=M+1
+      @SP
+      AM=M-1
+      D=M
+      @SYS_HALT
+      D;JEQ
+    `).instructions;
+
+    for (const [rom, switchAt] of [
+      [oneInstr, 2],
+      [twoInstr, 12],
+      [jackHalt, 12],
+    ] as const) {
+      const ref = runWithEngine(rom, 'interp');
+      expect(ref.suspectHalt).toBe(true);
+      expect(ref.halted).toBe(true);
+      for (const engine of ['js', 'wasm', 'wasm-to-interp', 'interp-to-wasm'] as const) {
+        const got = runWithEngine(rom, engine, switchAt);
+        expect(got).toEqual(ref);
+      }
+    }
+
+    const localHaltCases: readonly (readonly [string, boolean, bigint, number])[] = [
+      ['roms/Float.hack', true, 65_730_868n, 25_000_000],
+      ['roms/Pong.asm', false, 19_761_462n, 8_000_000],
+      ['roms/Float_asmlib.asm', false, 78_106_081n, 30_000_000],
+    ];
+    for (const [relPath, isHack, expectedCycles, switchAt] of localHaltCases) {
+      const fullPath = path.resolve(relPath);
+      if (!fs.existsSync(fullPath)) continue;
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const instructions = isHack
+        ? parseHackBinary(raw).instructions
+        : assembleHackAsm(raw, relPath).instructions;
+      const interp = runWithEngine(instructions, 'interp');
+      expect(interp.suspectHalt).toBe(true);
+      expect(interp.halted).toBe(true);
+      expect(interp.cycles).toBe(expectedCycles);
+      for (const engine of ['js', 'wasm', 'wasm-to-interp', 'interp-to-wasm'] as const) {
+        const got = runWithEngine(instructions, engine, switchAt);
+        expect(got).toEqual(interp);
+      }
+    }
+  }, 60_000);
 });

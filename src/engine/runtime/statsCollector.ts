@@ -456,6 +456,23 @@ export class StatsCollector {
     this.resetSinceChange();
   }
 
+  /**
+   * Handles user execution-mode switches (`JS JIT <-> Wasm JIT <-> Interpreter`).
+   * While actively running, defers the single `Since Change` reset to the authoritative
+   * `snap.actualMode` transition in `onSnapshot()` so in-flight old-mode cycles cannot leak into
+   * the new scope or cause a double reset. While paused/halted/waiting-KBD, resets immediately.
+   */
+  onExecutionModeChange(): void {
+    const isActivelyRunning =
+      this.hasStarted &&
+      (this.runState === ActualRunState.RUNNING ||
+        this.runState === ActualRunState.SLEEPING_THROTTLED);
+    if (!isActivelyRunning) {
+      this.resetSinceChange();
+      this.lastActualMode = null;
+    }
+  }
+
   /** Returns the latest 2 Hz sliding `1.0 s` speed (`hz === 0` until a full `1.0 s` completes). */
   getLiveSlidingSpeed(): LiveSlidingSpeedState {
     return { hz: this.live1sHz, seq: this.live1sSeq };

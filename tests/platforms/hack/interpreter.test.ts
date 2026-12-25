@@ -540,4 +540,139 @@ describe('interpreter', () => {
     const memRes = memCpu.runCycles(10, false);
     expect(memRes.fault).toEqual({ code: ErrorCode.ILLEGAL_RAM_WRITE, pc: 2, address: -32768 });
   });
+
+  it('supports opt-in exact first-pass allowFastHalt without affecting default exact-budget runs', () => {
+    // 1-instruction self-jump: PC=0 (@1), PC=1 (0;JMP).
+    const selfJumpRom = assembleHackAsm(`
+      @1
+      0;JMP
+    `);
+    const cpuDefault = makeCpu();
+    cpuDefault.loadRom(selfJumpRom.instructions);
+    const defaultRes = cpuDefault.runCycles(50, false);
+    expect(defaultRes).toEqual({ cyclesExecuted: 50, fault: null });
+
+    const cpuFastSelf = makeCpu();
+    cpuFastSelf.loadRom(selfJumpRom.instructions);
+    const fastSelfRes = cpuFastSelf.runCycles(50, false, true);
+    expect(fastSelfRes).toEqual({ cyclesExecuted: 2, fault: null, suspectHalt: true });
+    expect(cpuFastSelf.regPc).toBe(1);
+    expect(cpuFastSelf.regA).toBe(1);
+    expect(cpuFastSelf.cycles).toBe(2n);
+
+    // 2-instruction @HALT; 0;JMP after warmup, including a slice boundary between @HALT and 0;JMP.
+    const twoInstrRom = assembleHackAsm(`
+      @42
+      D=A
+      (HALT)
+      @HALT
+      0;JMP
+    `);
+    const cpuFastTwo = makeCpu();
+    cpuFastTwo.loadRom(twoInstrRom.instructions);
+    const fastTwoRes = cpuFastTwo.runCycles(50, false, true);
+    expect(fastTwoRes).toEqual({ cyclesExecuted: 4, fault: null, suspectHalt: true });
+    expect(cpuFastTwo.regPc).toBe(2);
+    expect(cpuFastTwo.regA).toBe(2);
+    expect(cpuFastTwo.regD).toBe(42);
+    expect(cpuFastTwo.cycles).toBe(4n);
+
+    const cpuSliced = makeCpu();
+    cpuSliced.loadRom(twoInstrRom.instructions);
+    expect(cpuSliced.runCycles(3, false, true)).toEqual({ cyclesExecuted: 3, fault: null });
+    expect(cpuSliced.regPc).toBe(3);
+    expect(cpuSliced.runCycles(50, false, true)).toEqual({
+      cyclesExecuted: 1,
+      fault: null,
+      suspectHalt: true,
+    });
+    expect(cpuSliced.regPc).toBe(2);
+    expect(cpuSliced.regA).toBe(2);
+    expect(cpuSliced.cycles).toBe(4n);
+
+    // Checked path (WARN + hit counting) preserves exact first-pass halt cycle.
+    const cpuChecked = makeCpu();
+    cpuChecked.views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.WARN;
+    cpuChecked.loadRom(twoInstrRom.instructions);
+    const checkedRes = cpuChecked.runCycles(50, true, true);
+    expect(checkedRes).toEqual({ cyclesExecuted: 4, fault: null, suspectHalt: true });
+    expect(cpuChecked.regPc).toBe(2);
+    expect(cpuChecked.cycles).toBe(4n);
+
+    // True non-halt loops (counter increment & keyboard wait) must not trigger suspectHalt.
+    const counterLoopRom = assembleHackAsm(`
+      (LOOP)
+      @16
+      M=M+1
+      @LOOP
+      0;JMP
+    `);
+    const cpuCounter = makeCpu();
+    cpuCounter.loadRom(counterLoopRom.instructions);
+    expect(cpuCounter.runCycles(50, false, true).suspectHalt).toBeUndefined();
+
+    const kbdWaitRom = assembleHackAsm(`
+      (WAIT)
+      @24576
+      D=M
+      @WAIT
+      D;JEQ
+    `);
+    const cpuKbd = makeCpu();
+    cpuKbd.loadRom(kbdWaitRom.instructions);
+    expect(cpuKbd.runCycles(50, false, true).suspectHalt).toBeUndefined();
+
+    // Multi-instruction Jack-style Sys.halt loop (period = 10) halts on exact first pass
+    // and halts cleanly again after reset().
+    const jackHaltRom = assembleHackAsm(`
+      @256
+      D=A
+      @SP
+      M=D
+      (SYS_HALT)
+      @SP
+      A=M
+      M=0
+      @SP
+      M=M+1
+      @SP
+      AM=M-1
+      D=M
+      @SYS_HALT
+      D;JEQ
+    `);
+    const cpuJack = makeCpu();
+    cpuJack.loadRom(jackHaltRom.instructions);
+    const jackRes1 = cpuJack.runCycles(100, false, true);
+    expect(jackRes1).toEqual({ cyclesExecuted: 14, fault: null, suspectHalt: true });
+    expect(cpuJack.regPc).toBe(4);
+    cpuJack.reset(true);
+    const jackRes2 = cpuJack.runCycles(100, false, true);
+    expect(jackRes2).toEqual({ cyclesExecuted: 14, fault: null, suspectHalt: true });
+    expect(cpuJack.regPc).toBe(4);
+
+    // STOP-mode illegal opcode and high-bit jump faults take precedence over suspectHalt.
+    const stopOpcodeRom = Uint16Array.from([
+      0b0000000000000001, // @1
+      0b111_0_000001_000_111, // undocumented comp=0b000001;JMP (no dest, no mem read)
+    ]);
+    const cpuStopOpcode = makeCpu();
+    cpuStopOpcode.views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.STOP;
+    cpuStopOpcode.loadRom(stopOpcodeRom);
+    const stopOpcodeRes = cpuStopOpcode.runCycles(10, false, true);
+    expect(stopOpcodeRes.fault?.code).toBe(ErrorCode.ILLEGAL_OPCODE);
+    expect(stopOpcodeRes.suspectHalt).toBeUndefined();
+
+    const stopHighBitRom = assembleHackAsm(`
+      @32767
+      A=!A
+      0;JMP
+    `);
+    const cpuStopHighBit = makeCpu();
+    cpuStopHighBit.views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.STOP;
+    cpuStopHighBit.loadRom(stopHighBitRom.instructions);
+    const stopHighBitRes = cpuStopHighBit.runCycles(10, false, true);
+    expect(stopHighBitRes.fault).toEqual({ code: ErrorCode.ILLEGAL_PC, pc: 2, address: 0x8000 });
+    expect(stopHighBitRes.suspectHalt).toBeUndefined();
+  });
 });

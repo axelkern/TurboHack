@@ -14,6 +14,7 @@ import {
 import { clearWarningLog, recordWarningEvent } from '../../engine/memory/warningLog.js';
 import type { MmioBus } from '../../engine/plugins/mmioBus.js';
 import { MMIO_UNMAPPED, MmioWriteResult } from '../../engine/plugins/types.js';
+import { probeHaltLoop } from '../../engine/runtime/haltDetector.js';
 import {
   CpuFeatureFlag,
   CtrlIndex,
@@ -36,13 +37,19 @@ import {
   HACK_DEST_A,
   HACK_DEST_D,
   HACK_DEST_M,
+  HACK_DEST_MASK,
   HACK_INSTR_C_BIT,
   HACK_INSTR_MEM_READ_BIT,
+  HACK_JUMP_MASK,
   HACK_KBD_ADDR,
   HACK_VRAM_END,
   HACK_VRAM_START,
+  isStandardAluControl,
 } from './isa.js';
 import type { InitialRamSegment } from './loader.js';
+
+const PURE_UNCOND_JUMP_MASK = HACK_INSTR_MEM_READ_BIT | HACK_DEST_MASK | HACK_JUMP_MASK;
+const FAST_HALT_PROBE_MAX_STEPS = 256;
 
 /**
  * Fills addressable Hack RAM and screen memory (`0..HACK_KBD_ADDR-1`) with pseudorandom
@@ -110,6 +117,7 @@ export class HackInterpreter {
   lastFault: InterpreterFault | null = null;
   private initialRamSegments: InitialRamSegment[] = [];
   private mmioBus: MmioBus | null = null;
+  private readonly seenBackEdge = new Uint8Array(MAX_ROM_WORDS);
 
   /**
    * Constructs an interpreter bound to an existing `SharedMemoryViews` instance.
@@ -164,6 +172,7 @@ export class HackInterpreter {
       this.views.rom.fill(0, len);
     }
     this.romLength = len;
+    this.seenBackEdge.fill(0);
     this.views.status[StatusIndex.TOTAL_ROM_WORDS] = len;
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.setInitialRamSegments(initialRam);
@@ -184,6 +193,7 @@ export class HackInterpreter {
     this.vramWrites = 0n;
     this.warningCount = 0;
     this.lastFault = null;
+    this.seenBackEdge.fill(0);
     this.views.hitCounters.fill(0);
     this.views.status[StatusIndex.ERROR_CODE] = ErrorCode.NONE;
     this.views.status[StatusIndex.ERROR_PC] = 0;
@@ -244,8 +254,12 @@ export class HackInterpreter {
   /**
    * Executes up to `budget` cycles, choosing the zero-overhead fast loop when safe or the
    * checked loop when bounds checking, telemetry, profiler hit counting, hardware ALU, or paste is active.
+   * When `allowFastHalt` is true, catches first-pass static/periodic halt loops (1-instruction
+   * `0;JMP`, 2-instruction `@HALT; 0;JMP`, and multi-instruction loops such as Jack `Sys.halt`)
+   * via first-seen back-edge probing (disabled by default for zero overhead in tests, benchmarks,
+   * and exact-budget runs).
    */
-  runCycles(budget: number, recordHits = false): StepRunResult {
+  runCycles(budget: number, recordHits = false, allowFastHalt = false): StepRunResult {
     if (budget <= 0) {
       return { cyclesExecuted: 0, fault: null };
     }
@@ -269,8 +283,7 @@ export class HackInterpreter {
       !recordHits &&
       activeBus === null
     ) {
-      const executed = this.runFastIgnore(budget);
-      return { cyclesExecuted: executed, fault: null };
+      return this.runFastIgnore(budget, allowFastHalt);
     }
 
     return this.runChecked(
@@ -282,13 +295,15 @@ export class HackInterpreter {
       recordHits,
       pasteActive,
       activeBus,
+      allowFastHalt,
     );
   }
 
-  private runFastIgnore(budget: number): number {
+  private runFastIgnore(budget: number, allowFastHalt: boolean): StepRunResult {
     const rom = this.views.rom;
     const ram = this.views.ram;
     const romLength = this.romLength;
+    const seenBackEdge = this.seenBackEdge;
 
     let a = this.regA;
     let d = this.regD;
@@ -371,7 +386,9 @@ export class HackInterpreter {
         // Branchless 1-hot Hack jump mask (4=LT, 2=EQ, 1=GT); uses `(0 - alu)` and signed `>> 31`
         // to stay pure signed Int32 without JS `-0.0` or Uint32 deopts.
         const condBit = (2 - ((alu >> 31) << 1) + ((0 - alu) >> 31)) | 0;
-        pc = (instr & condBit) !== 0 ? a & 0x7fff : (pc + 1) & 0x7fff;
+        const prevPc = pc;
+        const jumpTaken = (instr & condBit) !== 0;
+        pc = jumpTaken ? a & 0x7fff : (pc + 1) & 0x7fff;
 
         if ((instr & HACK_DEST_M) !== 0) {
           ram[a & 0xffff] = alu;
@@ -381,6 +398,38 @@ export class HackInterpreter {
         }
         if ((instr & HACK_DEST_D) !== 0) {
           d = (alu << 16) >> 16;
+        }
+        if (allowFastHalt && jumpTaken && pc <= prevPc) {
+          if (seenBackEdge[prevPc] === 0) {
+            if (
+              probeHaltLoop(
+                this.views,
+                romLength,
+                a,
+                d,
+                pc,
+                FAST_HALT_PROBE_MAX_STEPS,
+                this.mmioBus,
+              ).halted
+            ) {
+              const executed = budget - remaining + 1;
+              this.regA = a;
+              this.regD = d;
+              this.regPc = pc;
+              this.cycles += BigInt(executed);
+              this.syncKeyboardRegister();
+              return { cyclesExecuted: executed, fault: null, suspectHalt: true };
+            }
+            seenBackEdge[prevPc] = 1;
+          } else if (pc === prevPc && (instr & PURE_UNCOND_JUMP_MASK) === HACK_JUMP_MASK) {
+            const executed = budget - remaining + 1;
+            this.regA = a;
+            this.regD = d;
+            this.regPc = pc;
+            this.cycles += BigInt(executed);
+            this.syncKeyboardRegister();
+            return { cyclesExecuted: executed, fault: null, suspectHalt: true };
+          }
         }
       }
       remaining--;
@@ -392,7 +441,7 @@ export class HackInterpreter {
     this.cycles += BigInt(budget);
     // Re-sync KBD register in case stray guest writes touched 24576 in IGNORE mode.
     this.syncKeyboardRegister();
-    return budget;
+    return { cyclesExecuted: budget, fault: null };
   }
 
   private recordWarning(code: ErrorCodeValue, pc: number, addr: number): void {
@@ -420,11 +469,13 @@ export class HackInterpreter {
     recordHits: boolean,
     initialPasteActive: boolean,
     mmioBus: MmioBus | null,
+    allowFastHalt: boolean,
   ): StepRunResult {
     const rom = this.views.rom;
     const ram = this.views.ram;
     const hitCounters = this.views.hitCounters;
     const romLength = this.romLength;
+    const seenBackEdge = this.seenBackEdge;
     const checkHighBitJump = illegalAccessMode !== IllegalAccessMode.IGNORE && !allowHighBitJump;
 
     let a = this.regA;
@@ -642,6 +693,7 @@ export class HackInterpreter {
           }
           this.recordWarning(ErrorCode.ILLEGAL_PC, pc, target16);
         }
+        const prevPc = pc;
         pc = jumpTaken ? a & 0x7fff : (pc + 1) & 0x7fff;
 
         if ((instr & HACK_DEST_A) !== 0) {
@@ -649,6 +701,38 @@ export class HackInterpreter {
         }
         if ((instr & HACK_DEST_D) !== 0) {
           d = (alu << 16) >> 16;
+        }
+        if (allowFastHalt && jumpTaken && pc <= prevPc) {
+          if (seenBackEdge[prevPc] === 0) {
+            if (
+              probeHaltLoop(this.views, romLength, a, d, pc, FAST_HALT_PROBE_MAX_STEPS, mmioBus)
+                .halted
+            ) {
+              executed++;
+              this.regA = a;
+              this.regD = d;
+              this.regPc = pc;
+              this.cycles += BigInt(executed);
+              this.vramWrites += BigInt(localVramWrites);
+              this.syncKeyboardRegister();
+              return { cyclesExecuted: executed, fault: null, suspectHalt: true };
+            }
+            seenBackEdge[prevPc] = 1;
+          } else if (
+            pc === prevPc &&
+            (instr & PURE_UNCOND_JUMP_MASK) === HACK_JUMP_MASK &&
+            (hardwareAlu || isStandardAluControl(aluControl)) &&
+            !(checkHighBitJump && a < 0)
+          ) {
+            executed++;
+            this.regA = a;
+            this.regD = d;
+            this.regPc = pc;
+            this.cycles += BigInt(executed);
+            this.vramWrites += BigInt(localVramWrites);
+            this.syncKeyboardRegister();
+            return { cyclesExecuted: executed, fault: null, suspectHalt: true };
+          }
         }
       }
 
