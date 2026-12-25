@@ -14,6 +14,7 @@ import {
   formatStatsDuration,
   formatStatsHostCycles,
   STATS_HISTORY_CAPACITY,
+  STATS_MIN_PEAK_MS,
   STATS_SUB_BUCKET_MS,
   StatsCollector,
 } from '../../src/engine/runtime/statsCollector.js';
@@ -616,7 +617,7 @@ describe('StatsCollector', () => {
     expect(view.scopes.sinceReset.runTimeMs).toBeCloseTo(1_000, 1);
   });
 
-  it('transitions Last 1s and 5s Trim smoothly on speed/mode change and auto-running reset', () => {
+  it('transitions Last 1s and 5s Trim smoothly on speed/mode change and clears them on Reset', () => {
     const collector = new StatsCollector();
     collector.onRomLoaded();
     collector.onSnapshot(makeSnap({ statsEpoch: 1 }), 0, false);
@@ -639,8 +640,9 @@ describe('StatsCollector', () => {
     collector.onReset(true);
     expect(collector.getSnapshot().scopes.sinceReset.cycles).toBe(0n);
     expect(collector.getSnapshot().ready).toBe(false);
-    expect(collector.getSnapshot().scopes.last1s.effectiveHz).toBeCloseTo(4_000_000);
-    expect(collector.getSnapshot().scopes.trim5s.effectiveHz).toBeCloseTo(4_000_000);
+    expect(collector.getSnapshot().scopes.last1s.effectiveHz).toBe(0);
+    expect(collector.getSnapshot().scopes.trim5s.effectiveHz).toBe(0);
+    expect(collector.getLiveSlidingSpeed().hz).toBe(0);
 
     // Non-auto-running reset clears into Ready.
     collector.onReset(false);
@@ -970,13 +972,13 @@ describe('StatsCollector', () => {
     expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(5_000_000_000);
     expect(collector.getLiveSlidingSpeed().seq).toBe(seqAt1s + 1);
 
-    // onSpeedOrModeChange() and onReset(true) preserve smooth sliding readout.
+    // onSpeedOrModeChange() preserves smooth sliding readout.
     collector.onSpeedOrModeChange();
     expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(5_000_000_000);
-    collector.onReset(true);
-    expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(5_000_000_000);
 
-    // onResume() and onReset(false) clear sliding speed until a fresh full 1.0 s completes.
+    // onReset(true), onResume(), and onReset(false) clear sliding speed until a fresh run completes.
+    collector.onReset(true);
+    expect(collector.getLiveSlidingSpeed().hz).toBe(0);
     collector.onResume();
     expect(collector.getLiveSlidingSpeed().hz).toBe(0);
     collector.onReset(false);
@@ -1348,9 +1350,10 @@ describe('StatsCollector', () => {
     expect(view.scopes.sinceReset.activeExecMs).toBeCloseTo(500);
   });
 
-  it('rejects stale old-epoch snapshots after auto-running Reset while keeping rolling windows', () => {
+  it('rejects stale old-epoch snapshots after auto-running Reset and clears rolling windows', () => {
     const collector = new StatsCollector();
     collector.onRomLoaded();
+    collector.setHistoryEnabled(true);
     collector.onSnapshot(
       makeSnap({
         actualRunState: ActualRunState.RUNNING,
@@ -1361,11 +1364,13 @@ describe('StatsCollector', () => {
       1_000,
       false,
     );
+    expect(collector.getSnapshot().history.length).toBe(1);
 
     collector.onReset(true);
     expect(collector.isStaleEpoch(1)).toBe(true);
-    expect(collector.getSnapshot().scopes.last1s.effectiveHz).toBeCloseTo(4_000_000);
-    expect(collector.getSnapshot().scopes.trim5s.effectiveHz).toBeCloseTo(4_000_000);
+    expect(collector.getSnapshot().scopes.last1s.effectiveHz).toBe(0);
+    expect(collector.getSnapshot().scopes.trim5s.effectiveHz).toBe(0);
+    expect(collector.getSnapshot().history.length).toBe(1);
 
     // Stale lower-cycle and PAUSED snapshots from old epoch must be dropped.
     expect(
@@ -1398,6 +1403,290 @@ describe('StatsCollector', () => {
     expect(view.scopes.sinceChange.cycles).toBe(1_000_000n);
     expect(view.scopes.sinceReset.cycles).toBe(1_000_000n);
     expect(view.scopes.rom.cycles).toBe(5_000_000n);
-    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(4_000_000);
+    expect(view.scopes.last1s.effectiveHz).toBe(0);
+    expect(view.history.length).toBe(1);
+  });
+
+  it('flushes sub-second halted runs cleanly across auto-reset without peak-of-average bugs', () => {
+    expect(STATS_MIN_PEAK_MS).toBe(50);
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.setHistoryEnabled(true);
+
+    // Run 1 (cold WASM): 600 ms @ 2.0 GHz, halts.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.HALTED,
+          cycles: 1_200_000_000n,
+          activeExecMs: 600,
+          hostClockKhz: 4_800_000,
+          hostClockFlags: HostClockFlag.VALID,
+          hostClockSeq: 1,
+          statsEpoch: 1,
+        }),
+        600,
+        false,
+      ),
+    ).toBe(true);
+
+    let view = collector.getSnapshot();
+    expect(view.scopes.last1s.activeExecMs).toBeCloseTo(600);
+    expect(view.scopes.last1s.runTimeMs).toBeCloseTo(600);
+    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(2_000_000_000);
+    expect(view.scopes.trim5s.runTimeMs).toBeCloseTo(600);
+    expect(view.scopes.sinceChange.peakHz).toBeCloseTo(2_000_000_000);
+    expect(view.scopes.rom.peakHz).toBeCloseTo(2_000_000_000);
+    expect(view.scopes.manual.peakHz).toBeCloseTo(2_000_000_000);
+    expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(2_000_000_000);
+    const seqRun1 = collector.getLiveSlidingSpeed().seq;
+    expect(view.history.length).toBe(1);
+
+    // Reset (Auto-Run ON) -> Run 2 (hot WASM): 250 ms @ 7.5 GHz, single-snapshot halt.
+    collector.onReset(true);
+    expect(collector.getSnapshot().scopes.last1s.runTimeMs).toBe(0);
+    expect(collector.getSnapshot().scopes.trim5s.runTimeMs).toBe(0);
+    expect(collector.getSnapshot().history.length).toBe(1);
+
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.HALTED,
+          cycles: 1_875_000_000n,
+          activeExecMs: 250,
+          hostClockKhz: 4_800_000,
+          hostClockFlags: HostClockFlag.VALID,
+          hostClockSeq: 2,
+          statsEpoch: 2,
+        }),
+        900,
+        false,
+      ),
+    ).toBe(true);
+
+    view = collector.getSnapshot();
+    // Last 1s and 5s Trim show Run 2's true 250 ms duration (never stale 1.0 s / 5.0 s).
+    expect(view.scopes.last1s.activeExecMs).toBeCloseTo(250);
+    expect(view.scopes.last1s.runTimeMs).toBeCloseTo(250);
+    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(7_500_000_000);
+    expect(view.scopes.trim5s.runTimeMs).toBeCloseTo(250);
+    expect(view.scopes.trim5s.effectiveHz).toBeCloseTo(7_500_000_000);
+    expect(view.scopes.sinceChange.effectiveHz).toBeCloseTo(7_500_000_000);
+    expect(view.scopes.sinceChange.peakHz).toBeCloseTo(7_500_000_000);
+    expect(view.scopes.sinceReset.peakHz).toBeCloseTo(7_500_000_000);
+    // ROM and Manual show true cumulative avg (~3.62 GHz) AND true peak (7.5 GHz, NOT avg!).
+    const expectedAvgHz = (3_075_000_000 * 1_000) / 850;
+    expect(view.scopes.rom.effectiveHz).toBeCloseTo(expectedAvgHz, -2);
+    expect(view.scopes.rom.peakHz).toBeCloseTo(7_500_000_000);
+    expect(view.scopes.manual.effectiveHz).toBeCloseTo(expectedAvgHz, -2);
+    expect(view.scopes.manual.peakHz).toBeCloseTo(7_500_000_000);
+    expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(7_500_000_000);
+    expect(collector.getLiveSlidingSpeed().seq).toBe(seqRun1 + 1);
+    expect(view.history.length).toBe(2);
+  });
+
+  it('guards single-instruction Step and sub-50 ms halts from polluting Peak, Overlay, or charts', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.setHistoryEnabled(true);
+    collector.onSnapshot(
+      makeSnap({ actualRunState: ActualRunState.PAUSED, statsEpoch: 1 }),
+      0,
+      false,
+    );
+
+    // Single-instruction Step while PAUSED updates Cycles only.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.PAUSED,
+          cycles: 1n,
+          activeExecMs: 0.01,
+          statsEpoch: 1,
+        }),
+        50,
+        false,
+      ),
+    ).toBe(false);
+    let view = collector.getSnapshot();
+    expect(view.scopes.sinceReset.cycles).toBe(1n);
+    expect(view.scopes.last1s.runTimeMs).toBe(0);
+    expect(view.scopes.rom.peakHz).toBe(0);
+    expect(collector.getLiveSlidingSpeed().hz).toBe(0);
+    expect(view.history.length).toBe(0);
+
+    // Sub-50 ms halted run flushes duration to Last 1s/5s Trim without latching Peak/Overlay/chart.
+    collector.onReset(true);
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.HALTED,
+          cycles: 300_000_000n,
+          activeExecMs: 30,
+          statsEpoch: 2,
+        }),
+        100,
+        false,
+      ),
+    ).toBe(true);
+    view = collector.getSnapshot();
+    expect(view.scopes.last1s.activeExecMs).toBeCloseTo(30);
+    expect(view.scopes.trim5s.activeExecMs).toBeCloseTo(30);
+    expect(view.scopes.rom.peakHz).toBe(0);
+    expect(collector.getLiveSlidingSpeed().hz).toBe(0);
+    expect(view.history.length).toBe(0);
+  });
+
+  it('keeps clean 1.0 s buckets on >= 1.0 s halt while checking trailing 1.0 s window for Peak', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.setHistoryEnabled(true);
+
+    // 1.0 s @ 7.0 GHz completes a full bucket and chart point.
+    expect(
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.RUNNING,
+          cycles: 7_000_000_000n,
+          activeExecMs: 1_000,
+          statsEpoch: 1,
+        }),
+        1_000,
+        false,
+      ),
+    ).toBe(true);
+    expect(collector.getSnapshot().scopes.sinceReset.peakHz).toBeCloseTo(7_000_000_000);
+    expect(collector.getSnapshot().history.length).toBe(1);
+
+    // Halt after 300 ms tail @ 8.0 GHz -> trailing 1.0 s = 0.7*7G + 0.3*8G = 7.30 GHz.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.HALTED,
+        cycles: 9_400_000_000n,
+        activeExecMs: 1_300,
+        statsEpoch: 1,
+      }),
+      1_300,
+      false,
+    );
+    const view = collector.getSnapshot();
+    expect(view.scopes.last1s.runTimeMs).toBeCloseTo(1_000);
+    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(7_000_000_000);
+    expect(view.scopes.trim5s.runTimeMs).toBeCloseTo(1_000);
+    expect(view.history.length).toBe(1);
+    expect(view.scopes.sinceChange.peakHz).toBeCloseTo(7_300_000_000);
+    expect(view.scopes.sinceReset.peakHz).toBeCloseTo(7_300_000_000);
+    expect(view.scopes.rom.peakHz).toBeCloseTo(7_300_000_000);
+    expect(view.scopes.manual.peakHz).toBeCloseTo(7_300_000_000);
+  });
+
+  it('excludes KBD idle from cumulative Peak Freq while keeping wall speed on Last 1s and Overlay', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 4_000_000_000n,
+        activeExecMs: 500,
+        kbdIdleMs: 0,
+        statsEpoch: 1,
+      }),
+      500,
+      false,
+    );
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.WAITING_KBD,
+        cycles: 4_000_000_000n,
+        activeExecMs: 500,
+        kbdIdleMs: 500,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    const view = collector.getSnapshot();
+    expect(view.scopes.last1s.effectiveHz).toBeCloseTo(4_000_000_000);
+    expect(collector.getLiveSlidingSpeed().hz).toBeCloseTo(4_000_000_000);
+    expect(view.scopes.sinceChange.effectiveHz).toBeCloseTo(8_000_000_000);
+    expect(view.scopes.sinceChange.peakHz).toBeCloseTo(8_000_000_000);
+    expect(view.scopes.sinceReset.peakHz).toBeCloseTo(8_000_000_000);
+    expect(view.scopes.rom.peakHz).toBeCloseTo(8_000_000_000);
+    expect(view.scopes.manual.peakHz).toBeCloseTo(8_000_000_000);
+  });
+
+  it('isolates Manual Peak Freq from pre-reset sub-buckets after mid-run resetManual()', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    // First 500 ms before resetManual() @ 10 GHz equivalent.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 5_000_000_000n,
+        activeExecMs: 500,
+        statsEpoch: 1,
+      }),
+      500,
+      false,
+    );
+    collector.resetManual();
+
+    // Next 500 ms @ 2 GHz mixes with pre-reset sub-bucket -> ROM latches 6 GHz, Manual stays 0!
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 6_000_000_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.rom.peakHz).toBeCloseTo(6_000_000_000);
+    expect(collector.getSnapshot().scopes.manual.peakHz).toBe(0);
+
+    // Next 500 ms @ 2 GHz completes pure post-reset 1.0 s window -> Manual latches strictly 2 GHz!
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 7_000_000_000n,
+        activeExecMs: 1_500,
+        statsEpoch: 1,
+      }),
+      1_500,
+      false,
+    );
+    expect(collector.getSnapshot().scopes.manual.peakHz).toBeCloseTo(2_000_000_000);
+  });
+
+  it('never populates ROM Peak Freq from cumulative average across many sub-50 ms runs', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    // 30 consecutive 40 ms runs = 1,200 ms total > 1.0 s, but no single run reached 50 ms.
+    for (let i = 1; i <= 30; i++) {
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.HALTED,
+          cycles: 200_000_000n,
+          activeExecMs: 40,
+          statsEpoch: i,
+        }),
+        i * 100,
+        false,
+      );
+      if (i < 30) {
+        collector.onReset(true);
+      }
+    }
+
+    const view = collector.getSnapshot();
+    expect(view.scopes.rom.activeExecMs).toBeCloseTo(1_200);
+    expect(view.scopes.rom.effectiveHz).toBeCloseTo(5_000_000_000);
+    expect(view.scopes.rom.peakHz).toBe(0);
+    expect(view.scopes.manual.peakHz).toBe(0);
   });
 });

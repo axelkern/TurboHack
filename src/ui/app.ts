@@ -2027,13 +2027,21 @@ export class TurboHackApp {
     }
 
     if (!this.isRunning || snap.actualRunState === ActualRunState.WAITING_KBD) {
+      if (!this.isRunning && liveSpeed.hz > 0 && liveSpeed.seq !== this.lastLiveSpeedSeq) {
+        this.lastLiveSpeedSeq = liveSpeed.seq;
+        const unit = resolveStableFrequencyUnit(liveSpeed.hz, this.lastSpeedUnit, targetHz);
+        this.lastSpeedUnit = unit;
+        this.lastActiveFrequencyText = formatFrequencyWithUnit(liveSpeed.hz, unit);
+      }
       const idleUnit = targetHz > 0 ? frequencyUnitForHz(targetHz) : 'MHz';
       const zeroSpeed = formatFrequencyWithUnit(0, idleUnit);
       if (this.statusSpeedEl.textContent !== zeroSpeed) this.statusSpeedEl.textContent = zeroSpeed;
       this.syncFrequencyOverlayText(this.lastActiveFrequencyText ?? zeroSpeed);
       this.statusSpeedEl.classList.remove('stat-speed-paced-ok', 'stat-speed-paced-behind');
       this.lastPacedStatus = isPaced ? 'on-target' : 'max';
-      this.lastLiveSpeedSeq = -1;
+      if (snap.actualRunState === ActualRunState.WAITING_KBD) {
+        this.lastLiveSpeedSeq = -1;
+      }
     } else if (liveSpeed.hz > 0) {
       if (liveSpeedChanged) {
         this.lastLiveSpeedSeq = liveSpeed.seq;
@@ -2157,7 +2165,7 @@ export class TurboHackApp {
     this.lastSpeedUnit = null;
     this.lastLiveSpeedSeq = -1;
     this.lastPeakSinceResetHz = 0;
-    this.statsPanel?.clearFreqUnits(['sinceChange', 'sinceReset']);
+    this.statsPanel?.clearFreqUnits(['last1s', 'trim5s', 'sinceChange', 'sinceReset']);
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
   }

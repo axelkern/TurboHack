@@ -206,7 +206,9 @@ function formatCellTooltip(
     return heldReason ? `${base}\n${heldReason}` : base;
   }
   if (row === 'peakHz' && col !== 'last1s' && s.peakHz > 0) {
-    return 'Highest completed 1 s bucket (guaranteed ≥ Frequency)';
+    return col === 'trim5s'
+      ? 'Highest 1 s wall frequency in the current 5 s window'
+      : 'Highest 1 s sliding emulation speed (or full run if < 1 s, ≥ 50 ms), excluding KBD idle';
   }
   return '';
 }

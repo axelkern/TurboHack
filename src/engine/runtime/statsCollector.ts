@@ -7,8 +7,8 @@
  * gating, and CSV export formatting.
  * Public API: StatsScopeId, StatsScopeSummary, StatsHistoryPoint, StatsViewSnapshot,
  * UnifiedPeakFrequencyState, LiveSlidingSpeedState, STATS_SUB_BUCKET_MS, STATS_BUCKET_MS,
- * STATS_TRIM_WINDOW, STATS_HISTORY_CAPACITY, computeTrimmedMean(), formatStatsDuration(),
- * formatStatsHostCycles(), formatStatsCsv(), StatsCollector.
+ * STATS_MIN_PEAK_MS, STATS_TRIM_WINDOW, STATS_HISTORY_CAPACITY, computeTrimmedMean(),
+ * formatStatsDuration(), formatStatsHostCycles(), formatStatsCsv(), StatsCollector.
  * Usage: const stats = new StatsCollector(); stats.onSnapshot(snap, performance.now(), isThrottled);
  */
 
@@ -78,6 +78,9 @@ export const STATS_SUB_BUCKET_MS = 500;
 /** Unified statistics bucket duration in milliseconds (`1 Hz` = two `500 ms` sub-buckets). */
 export const STATS_BUCKET_MS = 1_000;
 
+/** Minimum active+throttled execution duration (ms) to latch Peak Freq, held overlay, or chart point. */
+export const STATS_MIN_PEAK_MS = 50;
+
 /** Number of recent 1-second buckets used for the outlier-filtered trimmed average. */
 export const STATS_TRIM_WINDOW = 5;
 
@@ -95,6 +98,7 @@ interface SubBucket {
   readonly changeMaxActiveMs: number;
   readonly changeMaxCycles: bigint;
   readonly pureSinceChangeGen: number | null;
+  readonly pureManualGen: number | null;
   readonly hostClockHz: number;
 }
 
@@ -119,6 +123,7 @@ interface OpenBucketSlice {
   kbdMs: number;
   isMaxMode: boolean;
   readonly sinceChangeGen: number;
+  readonly manualGen: number;
 }
 
 interface ScopeAccumulator {
@@ -371,6 +376,7 @@ export class StatsCollector {
   // Eliminates exponential remainder leak when transitioning into WAITING_KBD.
   private openSlices: OpenBucketSlice[] = [];
   private sinceChangeGen = 0;
+  private manualGen = 0;
   private bucketHostSumHz = 0;
   private bucketHostCount = 0;
 
@@ -401,6 +407,7 @@ export class StatsCollector {
   /** Resets only the `Manual` scope accumulator. */
   resetManual(): void {
     resetAccumulator(this.scopes.manual);
+    this.manualGen++;
   }
 
   /** Clears all scopes, buckets, peaks, and history when loading a new ROM. */
@@ -409,6 +416,7 @@ export class StatsCollector {
       resetAccumulator(this.scopes[id]);
     }
     this.sinceChangeGen++;
+    this.manualGen++;
     this.resetSubBucketWindow();
     this.last1s = null;
     this.recentBuckets = [];
@@ -423,22 +431,20 @@ export class StatsCollector {
     this.clearHostProbeState();
   }
 
-  /** Clears `Since Change` / `Since Reset`; preserves rolling `Last 1s`/`5s Trim` on auto-running reset. */
+  /** Clears rolling windows (`Last 1s`/`5s Trim`), `Since Change`, and `Since Reset`; preserves `ROM`, `Manual`, and charts. */
   onReset(autoStart = false): void {
     this.resetSinceChange();
     resetAccumulator(this.scopes.sinceReset);
+    this.resetSubBucketWindow();
+    this.last1s = null;
+    this.recentBuckets = [];
+    this.resetOpenBucket();
     this.clearLocalParked();
     this.lastActualMode = null;
     this.awaitingNewEpoch = this.hasBaseline;
     this.awaitedOldEpoch = this.lastStatsEpoch;
-    if (autoStart) {
-      this.hasStarted = true;
-    } else {
-      this.resetSubBucketWindow();
-      this.last1s = null;
-      this.recentBuckets = [];
-      this.resetOpenBucket();
-      this.hasStarted = false;
+    this.hasStarted = autoStart;
+    if (!autoStart) {
       this.runState = ActualRunState.PAUSED;
     }
   }
@@ -564,6 +570,11 @@ export class StatsCollector {
     }
 
     const deltaMaxMode = !isThrottled && rawActiveMs > 0;
+    const isSingleStepOnly =
+      wasPausedLike &&
+      snap.actualRunState === ActualRunState.PAUSED &&
+      dCycles <= 1n &&
+      rawActiveMs + rawSleepMs < STATS_MIN_PEAK_MS;
 
     // When waking from Pause/KBD idle or changing effective mode, attribute old KBD time first,
     // then restart Since Change so the new active run starts cleanly.
@@ -579,7 +590,7 @@ export class StatsCollector {
       }
       this.addDeltas(dCycles, rawActiveMs, rawSleepMs, 0, deltaMaxMode, true);
     } else {
-      this.addDeltas(dCycles, rawActiveMs, rawSleepMs, dKbdMs, deltaMaxMode, !isNowPausedLike);
+      this.addDeltas(dCycles, rawActiveMs, rawSleepMs, dKbdMs, deltaMaxMode, !isSingleStepOnly);
     }
 
     if (isNowRunning) {
@@ -600,13 +611,15 @@ export class StatsCollector {
       }
     }
 
+    const drained = this.drainCompletedBuckets();
     if (isNowPausedLike) {
       this.localKbdAnchorMs = null;
-      return false;
+      const finalized = isSingleStepOnly ? false : this.finalizePausedRun();
+      return drained || finalized;
     }
     this.localKbdAnchorMs = snap.actualRunState === ActualRunState.WAITING_KBD ? nowMs : null;
 
-    return this.drainCompletedBuckets();
+    return drained;
   }
 
   /**
@@ -749,7 +762,8 @@ export class StatsCollector {
         !isKbdOnly &&
         !tailIsKbdOnly &&
         tail.isMaxMode === isMaxMode &&
-        tail.sinceChangeGen === this.sinceChangeGen
+        tail.sinceChangeGen === this.sinceChangeGen &&
+        tail.manualGen === this.manualGen
       ) {
         tail.cycles += cycles;
         tail.activeMs += activeMs;
@@ -764,6 +778,7 @@ export class StatsCollector {
       kbdMs,
       isMaxMode,
       sinceChangeGen: this.sinceChangeGen,
+      manualGen: this.manualGen,
     });
   }
 
@@ -788,14 +803,206 @@ export class StatsCollector {
       acc.activeExecMs += activeMs;
       acc.throttledSleepMs += sleepMs;
       acc.kbdIdleMs += kbdMs;
-      const accRunningMs = acc.activeExecMs + acc.throttledSleepMs;
-      if (accRunningMs >= STATS_BUCKET_MS) {
-        const accEffHz = (Number(acc.cycles) * 1_000) / accRunningMs;
-        if (accEffHz > acc.peakBucketHz) {
-          acc.peakBucketHz = accEffHz;
+    }
+  }
+
+  private latchPeakHz(hz: number, includeChange: boolean, includeManual: boolean): boolean {
+    if (!(hz > 0) || !Number.isFinite(hz)) {
+      return false;
+    }
+    let updated = false;
+    for (const id of CUMULATIVE_SCOPES) {
+      if (id === 'sinceChange' && !includeChange) continue;
+      if (id === 'manual' && !includeManual) continue;
+      const acc = this.scopes[id];
+      if (hz > acc.peakBucketHz) {
+        acc.peakBucketHz = hz;
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  private pushHistoryPoint(
+    effectiveHz: number,
+    hostClockHz: number,
+    hostCyclesPerGuest: number,
+    activeMs: number,
+    sleepMs: number,
+    kbdMs: number,
+    totalWallMs: number,
+  ): void {
+    if (!this.historyEnabled || this.chartPaused) {
+      return;
+    }
+    const point: StatsHistoryPoint = {
+      effectiveHz,
+      isThrottled: this.isThrottled,
+      hostClockGhz: hostClockHz > 0 ? hostClockHz / 1e9 : 0,
+      hostCyclesPerGuest,
+      hostLowConfidence: this.lastHostClockLowConfidence,
+      activePct: totalWallMs > 0 ? (activeMs * 100) / totalWallMs : 0,
+      throttledPct: totalWallMs > 0 ? (sleepMs * 100) / totalWallMs : 0,
+      kbdIdlePct: totalWallMs > 0 ? (kbdMs * 100) / totalWallMs : 0,
+    };
+    this.history.push(point);
+    if (this.history.length > STATS_HISTORY_CAPACITY) {
+      this.history.shift();
+    }
+  }
+
+  private finalizePausedRun(): boolean {
+    const priorSub = this.pendingPairSub;
+    const avgSubHostHz =
+      this.bucketHostCount > 0 ? this.bucketHostSumHz / this.bucketHostCount : this.lastHostClockHz;
+
+    let cycles = priorSub ? priorSub.cycles : 0n;
+    let activeExecMs = priorSub ? priorSub.activeExecMs : 0;
+    let throttledSleepMs = priorSub ? priorSub.throttledSleepMs : 0;
+    let kbdIdleMs = priorSub ? priorSub.kbdIdleMs : 0;
+    let sliceMaxActiveMs = 0;
+    let sliceMaxCycles = 0n;
+    let sliceChangeMaxActiveMs = 0;
+    let sliceChangeMaxCycles = 0n;
+    let pureChange = priorSub ? priorSub.pureSinceChangeGen === this.sinceChangeGen : true;
+    let pureManual = priorSub ? priorSub.pureManualGen === this.manualGen : true;
+
+    for (const slice of this.openSlices) {
+      cycles += slice.cycles;
+      activeExecMs += slice.activeMs;
+      throttledSleepMs += slice.sleepMs;
+      kbdIdleMs += slice.kbdMs;
+      if (slice.sinceChangeGen !== this.sinceChangeGen) {
+        pureChange = false;
+      }
+      if (slice.manualGen !== this.manualGen) {
+        pureManual = false;
+      }
+      if (slice.isMaxMode) {
+        sliceMaxActiveMs += slice.activeMs;
+        sliceMaxCycles += slice.cycles;
+        if (slice.sinceChangeGen === this.sinceChangeGen) {
+          sliceChangeMaxActiveMs += slice.activeMs;
+          sliceChangeMaxCycles += slice.cycles;
         }
       }
     }
+
+    this.openSlices = [];
+    this.pendingPairSub = null;
+    this.bucketHostSumHz = 0;
+    this.bucketHostCount = 0;
+
+    const runningMs = activeExecMs + throttledSleepMs;
+    const totalWallMs = runningMs + kbdIdleMs;
+    if (totalWallMs <= 0 && cycles === 0n) {
+      this.subBuckets = [];
+      return false;
+    }
+
+    // Case 1: entire run finished in < 1.0 s (no full 1 s bucket completed yet).
+    if (this.last1s === null) {
+      this.subBuckets = [];
+      const maxActiveMs = (priorSub ? priorSub.maxActiveMs : 0) + sliceMaxActiveMs;
+      const maxCycles = (priorSub ? priorSub.maxCycles : 0n) + sliceMaxCycles;
+      const effectiveHz = totalWallMs > 0 ? (Number(cycles) * 1_000) / totalWallMs : 0;
+      const maxBurstHz = maxActiveMs > 0 ? (Number(maxCycles) * 1_000) / maxActiveMs : 0;
+
+      const priorHostMs = priorSub && priorSub.hostClockHz > 0 ? priorSub.maxActiveMs : 0;
+      const sliceHostMs = avgSubHostHz > 0 ? sliceMaxActiveMs : 0;
+      const hostNumer =
+        (priorSub && priorSub.hostClockHz > 0 ? priorSub.hostClockHz * priorSub.maxActiveMs : 0) +
+        (avgSubHostHz > 0 ? avgSubHostHz * sliceMaxActiveMs : 0);
+      const hostDenom = priorHostMs + sliceHostMs;
+      const hostClockHz = hostDenom > 0 ? hostNumer / hostDenom : 0;
+      const bucketIsMaxMode = maxActiveMs > 0;
+      const hostCyclesPerGuest =
+        bucketIsMaxMode && hostClockHz > 0 && maxBurstHz > 0 ? hostClockHz / maxBurstHz : 0;
+
+      if (priorSub && priorSub.hostClockHz > 0 && priorSub.changeMaxActiveMs > 0) {
+        const sc = this.scopes.sinceChange;
+        sc.pairedHostCycles += priorSub.hostClockHz * (priorSub.changeMaxActiveMs / 1_000);
+        sc.pairedActiveMs += priorSub.changeMaxActiveMs;
+        sc.pairedGuestCycles += priorSub.changeMaxCycles;
+        sc.hostClockLowConfidence = this.lastHostClockLowConfidence;
+        sc.hostClockLastRatioMilli = this.lastHostClockRatioMilli;
+      }
+      if (avgSubHostHz > 0 && sliceChangeMaxActiveMs > 0) {
+        const sc = this.scopes.sinceChange;
+        sc.pairedHostCycles += avgSubHostHz * (sliceChangeMaxActiveMs / 1_000);
+        sc.pairedActiveMs += sliceChangeMaxActiveMs;
+        sc.pairedGuestCycles += sliceChangeMaxCycles;
+        sc.hostClockLowConfidence = this.lastHostClockLowConfidence;
+        sc.hostClockLastRatioMilli = this.lastHostClockRatioMilli;
+      }
+
+      const completed: CompletedBucket = {
+        cycles,
+        activeExecMs,
+        throttledSleepMs,
+        kbdIdleMs,
+        totalWallMs,
+        effectiveHz,
+        hostClockHz,
+        hostClockLowConfidence: this.lastHostClockLowConfidence,
+        hostClockRatioMilli: this.lastHostClockRatioMilli,
+        hostCyclesPerGuest,
+        isMaxMode: bucketIsMaxMode,
+      };
+      this.last1s = completed;
+      this.recentBuckets.push(completed);
+      if (this.recentBuckets.length > STATS_TRIM_WINDOW) {
+        this.recentBuckets.shift();
+      }
+
+      if (runningMs >= STATS_MIN_PEAK_MS && cycles > 0n) {
+        const runActiveHz = (Number(cycles) * 1_000) / runningMs;
+        this.latchPeakHz(runActiveHz, pureChange, pureManual);
+        this.live1sHz = effectiveHz;
+        this.live1sSeq++;
+        this.pushHistoryPoint(
+          effectiveHz,
+          hostClockHz,
+          hostCyclesPerGuest,
+          activeExecMs,
+          throttledSleepMs,
+          kbdIdleMs,
+          totalWallMs,
+        );
+      }
+      return true;
+    }
+
+    // Case 2: run lasted >= 1.0 s — preserve clean 1.0 s buckets in Last 1s/5s Trim/charts,
+    // and evaluate the trailing 1.0 s sliding window ending at halt/pause for Peak Freq.
+    let peakUpdated = false;
+    if (runningMs >= STATS_MIN_PEAK_MS && totalWallMs < STATS_BUCKET_MS) {
+      let trailCycles = cycles;
+      let trailRunningMs = runningMs;
+      let trailPureChange = pureChange;
+      let trailPureManual = pureManual;
+      let needPriorMs = STATS_BUCKET_MS - totalWallMs;
+
+      for (let i = this.subBuckets.length - 1; i >= 0 && needPriorMs > 0; i--) {
+        const sub = this.subBuckets[i];
+        if (!sub || sub.totalWallMs <= 0) continue;
+        if (sub.pureSinceChangeGen !== this.sinceChangeGen) trailPureChange = false;
+        if (sub.pureManualGen !== this.manualGen) trailPureManual = false;
+        const takeFrac = Math.min(1, needPriorMs / sub.totalWallMs);
+        const takeCycles = BigInt(Math.round(Number(sub.cycles) * takeFrac));
+        trailCycles += takeCycles <= sub.cycles ? takeCycles : sub.cycles;
+        trailRunningMs += (sub.activeExecMs + sub.throttledSleepMs) * takeFrac;
+        needPriorMs -= sub.totalWallMs * takeFrac;
+      }
+
+      if (trailRunningMs >= STATS_MIN_PEAK_MS && trailCycles > 0n) {
+        const trailActiveHz = (Number(trailCycles) * 1_000) / trailRunningMs;
+        peakUpdated = this.latchPeakHz(trailActiveHz, trailPureChange, trailPureManual);
+      }
+    }
+
+    this.subBuckets = [];
+    return peakUpdated;
   }
 
   private recordHostProbe(hz: number): void {
@@ -860,6 +1067,7 @@ export class StatsCollector {
       let emitChangeMaxActiveMs = 0;
       let emitChangeMaxCycles = 0n;
       let allCurrentGen = true;
+      let allCurrentManualGen = true;
 
       while (needMs > 0 && this.openSlices.length > 0) {
         const head = this.openSlices[0];
@@ -871,6 +1079,9 @@ export class StatsCollector {
         }
         if (head.sinceChangeGen !== this.sinceChangeGen) {
           allCurrentGen = false;
+        }
+        if (head.manualGen !== this.manualGen) {
+          allCurrentManualGen = false;
         }
         if (headWallMs <= needMs) {
           emitActive += head.activeMs;
@@ -930,6 +1141,7 @@ export class StatsCollector {
         changeMaxActiveMs: emitChangeMaxActiveMs,
         changeMaxCycles: emitChangeMaxCycles,
         pureSinceChangeGen: allCurrentGen ? this.sinceChangeGen : null,
+        pureManualGen: allCurrentManualGen ? this.manualGen : null,
         hostClockHz: emitMaxActiveMs > 0 ? avgSubHostHz : 0,
       };
 
@@ -938,8 +1150,8 @@ export class StatsCollector {
         this.subBuckets.shift();
       }
 
-      // Update the 2 Hz sliding 1.0 s speed and latch Peak Freq on the exact same window so
-      // Peak Freq is guaranteed >= every value ever shown in the Status Bar or Frequency Overlay.
+      // Update the 2 Hz sliding 1.0 s wall speed (for Status Bar / Overlay) and latch cumulative
+      // Peak Freq over active+throttled time (excluding KBD idle) on the same sliding window.
       if (this.subBuckets.length === 2) {
         const s0 = this.subBuckets[0];
         const s1 = this.subBuckets[1];
@@ -951,20 +1163,16 @@ export class StatsCollector {
           this.live1sHz = slidingEffectiveHz;
           this.live1sSeq++;
 
-          const pureCurrentChange =
-            s0.pureSinceChangeGen === this.sinceChangeGen &&
-            s1.pureSinceChangeGen === this.sinceChangeGen;
-          if (slidingEffectiveHz > 0) {
-            for (const id of CUMULATIVE_SCOPES) {
-              if (id === 'sinceChange' && !pureCurrentChange) continue;
-              const acc = this.scopes[id];
-              if (
-                acc.activeExecMs + acc.throttledSleepMs >= STATS_BUCKET_MS &&
-                slidingEffectiveHz > acc.peakBucketHz
-              ) {
-                acc.peakBucketHz = slidingEffectiveHz;
-              }
-            }
+          const slidingRunningMs =
+            s0.activeExecMs + s0.throttledSleepMs + s1.activeExecMs + s1.throttledSleepMs;
+          if (slidingRunningMs >= STATS_MIN_PEAK_MS && slidingCycles > 0n) {
+            const slidingActiveHz = (Number(slidingCycles) * 1_000) / slidingRunningMs;
+            const pureCurrentChange =
+              s0.pureSinceChangeGen === this.sinceChangeGen &&
+              s1.pureSinceChangeGen === this.sinceChangeGen;
+            const pureCurrentManual =
+              s0.pureManualGen === this.manualGen && s1.pureManualGen === this.manualGen;
+            this.latchPeakHz(slidingActiveHz, pureCurrentChange, pureCurrentManual);
           }
         }
       }
@@ -1034,21 +1242,16 @@ export class StatsCollector {
           this.recentBuckets.shift();
         }
 
-        if (this.historyEnabled && !this.chartPaused && !this.isPausedLike(this.runState)) {
-          const point: StatsHistoryPoint = {
+        if (!this.isPausedLike(this.runState)) {
+          this.pushHistoryPoint(
             effectiveHz,
-            isThrottled: this.isThrottled,
-            hostClockGhz: hostClockHz > 0 ? hostClockHz / 1e9 : 0,
+            hostClockHz,
             hostCyclesPerGuest,
-            hostLowConfidence: this.lastHostClockLowConfidence,
-            activePct: pairTotalMs > 0 ? (pairActive * 100) / pairTotalMs : 0,
-            throttledPct: pairTotalMs > 0 ? (pairSleep * 100) / pairTotalMs : 0,
-            kbdIdlePct: pairTotalMs > 0 ? (pairKbd * 100) / pairTotalMs : 0,
-          };
-          this.history.push(point);
-          if (this.history.length > STATS_HISTORY_CAPACITY) {
-            this.history.shift();
-          }
+            pairActive,
+            pairSleep,
+            pairKbd,
+            pairTotalMs,
+          );
         }
 
         emittedBucketAny = true;
