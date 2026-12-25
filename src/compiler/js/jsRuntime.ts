@@ -126,7 +126,7 @@ export class JsJitRuntime {
   ) {
     this.views = views;
     this.cpu = cpu;
-    this.planOptions = planOptions;
+    this.planOptions = { branchlessSelectScope: 'none', ...planOptions };
     this.mmioBus = mmioBus ?? null;
     this.exactSafetyMargin = computeExactSafetyMargin(planOptions);
   }

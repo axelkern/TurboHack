@@ -207,6 +207,8 @@ function collectGuardOriginsInLoop(
         walk(node.thenBranch);
         if (node.elseBranch) walk(node.elseBranch);
         break;
+      case 'SelectIf':
+        break;
       case 'SwitchPc':
         for (const c of node.cases) walk(c.branch);
         walk(node.fallbackBranch);
@@ -359,6 +361,8 @@ function scanLoopBody(root: StructuredNode, enclosing: EnclosingGuardContext): L
         }
         break;
       }
+      case 'SelectIf':
+        break;
       case 'SwitchPc':
         for (const c of node.cases) walk(c.branch, true, inInnerGuard);
         walk(node.fallbackBranch, true, inInnerGuard);
@@ -552,6 +556,8 @@ function rewriteLoopBodyPromoted(
           thenBranch: rewrite(node.thenBranch, inInnerGuard),
           elseBranch: node.elseBranch ? rewrite(node.elseBranch, inInnerGuard) : null,
         };
+      case 'SelectIf':
+        return node;
       case 'SwitchPc':
         return {
           ...node,
@@ -655,6 +661,13 @@ function collectUsedValues(root: StructuredNode, isStopMode: boolean): Set<ValId
         used.add(node.condVal);
         walk(node.thenBranch);
         if (node.elseBranch) walk(node.elseBranch);
+        break;
+      case 'SelectIf':
+        used.add(node.condVal);
+        for (const a of node.assigns) {
+          if (a.thenVal !== null) used.add(a.thenVal);
+          if (a.elseVal !== null) used.add(a.elseVal);
+        }
         break;
       case 'Guard':
         walk(node.fastBranch);
@@ -762,6 +775,8 @@ function pruneDeadPureOps(root: StructuredNode, isStopMode: boolean): Structured
             thenBranch: prune(node.thenBranch),
             elseBranch: node.elseBranch ? prune(node.elseBranch) : null,
           };
+        case 'SelectIf':
+          return node;
         case 'Guard':
           return {
             ...node,
@@ -835,6 +850,8 @@ export function promoteLoopScalars(
           thenBranch: visit(node.thenBranch, enclosing),
           elseBranch: node.elseBranch ? visit(node.elseBranch, enclosing) : null,
         };
+      case 'SelectIf':
+        return node;
       case 'SwitchPc':
         return {
           ...node,

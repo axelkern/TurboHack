@@ -22,6 +22,8 @@ import {
   toSigned16,
 } from '../../platforms/hack/isa.js';
 
+import type { BranchlessSelectScope } from '../structurer/branchlessSelect.js';
+
 export const MAX_BLOCK_INSTRS = 128;
 export const MAX_LOOP_REGION_BLOCKS = 24;
 export const MAX_LOOP_REGION_INSTRS = 256;
@@ -71,6 +73,7 @@ export interface RegionPlanOptions {
   readonly enableGuardedPointerSsa: boolean;
   readonly enableGuardedTracing: boolean;
   readonly enableIndirectLoopClosing: boolean;
+  readonly branchlessSelectScope?: BranchlessSelectScope;
 }
 
 /** Balanced defaults empirically tuned across all benchmarked ROMs for high throughput and fast compilation. */
@@ -84,6 +87,7 @@ export const DEFAULT_REGION_PLAN_OPTIONS: RegionPlanOptions = {
   enableGuardedPointerSsa: true,
   enableGuardedTracing: true,
   enableIndirectLoopClosing: true,
+  branchlessSelectScope: 'all',
 };
 
 /** Bounded CFG region selected for SSA lifting and recompilation. */

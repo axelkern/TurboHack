@@ -45,6 +45,7 @@ import {
   type GuardedPointerRange,
 } from './ir/guardedPointerSsa.js';
 import type { CompileProfile } from './profile.js';
+import { lowerBranchlessSelects } from './structurer/branchlessSelect.js';
 import { promoteLoopScalars } from './structurer/loopScalarPromotion.js';
 import { markStaticHalts } from './structurer/staticHalt.js';
 import type { StructuredRegion } from './structurer/structuredIr.js';
@@ -1420,7 +1421,10 @@ export function compileRegion(
     plan,
     optimizedIr,
     ...(baseline.rawIr ? { rawIr: baseline.rawIr } : {}),
-    structured: promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
+    structured: lowerBranchlessSelects(
+      promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
+      { scope: planOptions.branchlessSelectScope ?? 'all' },
+    ),
     guards,
   });
 

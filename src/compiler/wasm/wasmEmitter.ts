@@ -269,6 +269,43 @@ function collectWasmTreeAnalysis(root: StructuredNode, profile: CompileProfile):
         }
         lastOpsDefs = new Set<ValId>();
         break;
+      case 'SelectIf': {
+        bumpExt(node.condVal);
+        opsBlockCount++;
+        totalAddCycles += 2;
+        const localDefs = new Set<ValId>();
+        const noteSelUse = (v: ValId): void => {
+          bumpOp(v);
+          if (!localDefs.has(v)) crossBlockVals.add(v);
+        };
+        for (const op of [...node.thenOps, ...node.elseOps]) {
+          switch (op.kind) {
+            case 'Const16':
+            case 'GetLocal':
+            case 'GetGuardBase':
+            case 'GetPromoted':
+              localDefs.add(op.dst);
+              break;
+            case 'AluUnary':
+              noteSelUse(op.src);
+              localDefs.add(op.dst);
+              break;
+            case 'AluBinary':
+              noteSelUse(op.lhs);
+              noteSelUse(op.rhs);
+              localDefs.add(op.dst);
+              break;
+            default:
+              break;
+          }
+        }
+        for (const a of node.assigns) {
+          if (a.thenVal !== null) noteSelUse(a.thenVal);
+          if (a.elseVal !== null) noteSelUse(a.elseVal);
+        }
+        lastOpsDefs = localDefs;
+        break;
+      }
       case 'Guard': {
         const fastStats = collectWasmTreeAnalysis(node.fastBranch, profile);
         const fallbackStats = collectWasmTreeAnalysis(node.fallbackBranch, profile);
@@ -467,6 +504,8 @@ function collectUsedGuardBases(root: StructuredNode): Set<number> {
         walk(node.thenBranch);
         if (node.elseBranch) walk(node.elseBranch);
         break;
+      case 'SelectIf':
+        break;
       case 'Guard':
         walk(node.fastBranch);
         walk(node.fallbackBranch);
@@ -585,10 +624,12 @@ function emitRegionBody(
   const controlStack: ControlFrame[] = [];
   let currentLoopDepth = 0;
 
-  // Scratch locals for single-budget exit math, indirect PC masking, and MMIO write results.
+  // Scratch locals for single-budget exit math, indirect PC masking, SelectIf, and MMIO write results.
   let singleBudgetTemp = -1;
   let exitPcTemp = -1;
   let mmioTmpLocal = -1;
+  let selectCondLocal = -1;
+  const selectTempLocals: number[] = [];
   let stackedVal: ValId | null = null;
   const getMmioTmp = (): number => {
     if (mmioTmpLocal < 0) mmioTmpLocal = allocLocal();
@@ -2103,6 +2144,302 @@ function emitRegionBody(
         for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
         break;
       }
+      case 'SelectIf': {
+        const writtenLocals = new Set<number>();
+        const writtenPromoted = new Set<number>();
+        const directAssignVals = new Set<ValId>();
+        const selUses = new Map<ValId, number>();
+        const bumpSelUse = (v: ValId): void => {
+          selUses.set(v, (selUses.get(v) ?? 0) + 1);
+        };
+        for (const a of node.assigns) {
+          if (a.target.kind === 'Local') writtenLocals.add(a.target.slot);
+          else writtenPromoted.add(a.target.slot);
+          if (a.thenVal !== null) {
+            directAssignVals.add(a.thenVal);
+            bumpSelUse(a.thenVal);
+          }
+          if (a.elseVal !== null) {
+            directAssignVals.add(a.elseVal);
+            bumpSelUse(a.elseVal);
+          }
+        }
+        const allPureOps = [...node.thenOps, ...node.elseOps];
+        for (const op of allPureOps) {
+          if (op.kind === 'AluUnary') bumpSelUse(op.src);
+          else if (op.kind === 'AluBinary') {
+            bumpSelUse(op.lhs);
+            bumpSelUse(op.rhs);
+          }
+        }
+
+        const selectLocalDefs = new Set<ValId>();
+        const inlineOps = new Map<ValId, (typeof node.thenOps)[number]>();
+        const canInlineOps = node.assigns.length === 1;
+        let tempIdx = 0;
+        const allocSelectTemp = (dst: ValId): number => {
+          let localIdx = selectTempLocals[tempIdx];
+          if (localIdx === undefined) {
+            localIdx = allocLocal();
+            selectTempLocals.push(localIdx);
+          }
+          tempIdx++;
+          constMap.delete(dst);
+          valToLocal.set(dst, localIdx);
+          selectLocalDefs.add(dst);
+          return localIdx;
+        };
+
+        const emitAluOp = (
+          op: (typeof node.thenOps)[number],
+          pushVal: (v: ValId) => void,
+        ): void => {
+          if (op.kind === 'AluUnary') {
+            if (op.op === 'Not') {
+              pushVal(op.src);
+              code.i32Const(-1);
+              code.op(WasmOp.I32_XOR);
+            } else if (op.op === 'Neg') {
+              code.i32Const(0);
+              pushVal(op.src);
+              code.op(WasmOp.I32_SUB);
+              code.op(WasmOp.I32_EXTEND16_S);
+            } else if (op.op === 'Inc') {
+              pushVal(op.src);
+              code.i32Const(1);
+              code.op(WasmOp.I32_ADD);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
+            } else {
+              pushVal(op.src);
+              code.i32Const(1);
+              code.op(WasmOp.I32_SUB);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
+            }
+            return;
+          }
+          if (op.kind === 'AluBinary') {
+            pushVal(op.lhs);
+            pushVal(op.rhs);
+            if (op.op === 'Add') {
+              code.op(WasmOp.I32_ADD);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
+            } else if (op.op === 'Sub') {
+              code.op(WasmOp.I32_SUB);
+              if (!op.noWrap16) code.op(WasmOp.I32_EXTEND16_S);
+            } else if (op.op === 'And') {
+              code.op(WasmOp.I32_AND);
+            } else if (op.op === 'Or') {
+              code.op(WasmOp.I32_OR);
+            } else {
+              code.op(WasmOp.I32_SHL);
+              code.op(WasmOp.I32_EXTEND16_S);
+            }
+            return;
+          }
+          throw new Error(`Internal WASM compiler error: unexpected ALU op ${op.kind} in SelectIf`);
+        };
+
+        const emitSelectVal = (v: ValId): void => {
+          const inlined = inlineOps.get(v);
+          if (!inlined) {
+            emitPushVal(v);
+            return;
+          }
+          switch (inlined.kind) {
+            case 'Const16':
+              code.i32Const(inlined.value | 0);
+              break;
+            case 'GetGuardBase': {
+              const gLocal = guardBaseLocals.get(inlined.ramAddr);
+              if (gLocal === undefined) {
+                throw new Error(
+                  `Internal WASM compiler error: unbound guard base RAM[${inlined.ramAddr}]`,
+                );
+              }
+              code.localGet(gLocal);
+              break;
+            }
+            case 'GetLocal':
+              code.localGet(inlined.slot === LocalSlot.A ? LOCAL_A : LOCAL_D);
+              break;
+            case 'GetPromoted': {
+              const info = promotedBySlot.get(inlined.slot);
+              if (!info) {
+                throw new Error(
+                  `Internal WASM compiler error: unbound promoted slot ${inlined.slot}`,
+                );
+              }
+              code.localGet(info.valLocal);
+              break;
+            }
+            case 'AluUnary':
+            case 'AluBinary':
+              emitAluOp(inlined, emitSelectVal);
+              break;
+            default:
+              throw new Error(
+                `Internal WASM compiler error: impure op ${inlined.kind} in SelectIf`,
+              );
+          }
+        };
+
+        for (const op of allPureOps) {
+          switch (op.kind) {
+            case 'Const16':
+              guardPtrOrigins.delete(op.dst);
+              selectLocalDefs.add(op.dst);
+              if (canInlineOps && selUses.get(op.dst) === 1) {
+                inlineOps.set(op.dst, op);
+              } else if (inDispatchLoop) {
+                code.i32Const(op.value | 0);
+                code.localSet(allocSelectTemp(op.dst));
+              } else {
+                valToLocal.delete(op.dst);
+                constMap.set(op.dst, op.value | 0);
+              }
+              break;
+            case 'GetGuardBase': {
+              guardPtrOrigins.delete(op.dst);
+              const gLocal = guardBaseLocals.get(op.ramAddr);
+              if (gLocal === undefined) {
+                throw new Error(
+                  `Internal WASM compiler error: unbound guard base RAM[${op.ramAddr}]`,
+                );
+              }
+              selectLocalDefs.add(op.dst);
+              if (canInlineOps && selUses.get(op.dst) === 1) {
+                inlineOps.set(op.dst, op);
+              } else {
+                constMap.delete(op.dst);
+                valToLocal.set(op.dst, gLocal);
+              }
+              break;
+            }
+            case 'GetLocal': {
+              guardPtrOrigins.delete(op.dst);
+              const srcLocal = op.slot === LocalSlot.A ? LOCAL_A : LOCAL_D;
+              const canAlias =
+                node.assigns.length <= 1 ||
+                !writtenLocals.has(op.slot) ||
+                !directAssignVals.has(op.dst);
+              selectLocalDefs.add(op.dst);
+              if (canAlias) {
+                if (canInlineOps && selUses.get(op.dst) === 1) {
+                  inlineOps.set(op.dst, op);
+                } else {
+                  constMap.delete(op.dst);
+                  valToLocal.set(op.dst, srcLocal);
+                }
+              } else {
+                code.localGet(srcLocal);
+                code.localSet(allocSelectTemp(op.dst));
+              }
+              break;
+            }
+            case 'GetPromoted': {
+              guardPtrOrigins.delete(op.dst);
+              const info = promotedBySlot.get(op.slot);
+              if (!info) {
+                throw new Error(`Internal WASM compiler error: unbound promoted slot ${op.slot}`);
+              }
+              const canAlias =
+                node.assigns.length <= 1 ||
+                !writtenPromoted.has(op.slot) ||
+                !directAssignVals.has(op.dst);
+              selectLocalDefs.add(op.dst);
+              if (canAlias) {
+                if (canInlineOps && selUses.get(op.dst) === 1) {
+                  inlineOps.set(op.dst, op);
+                } else {
+                  constMap.delete(op.dst);
+                  valToLocal.set(op.dst, info.valLocal);
+                }
+              } else {
+                code.localGet(info.valLocal);
+                code.localSet(allocSelectTemp(op.dst));
+              }
+              break;
+            }
+            case 'AluUnary':
+            case 'AluBinary':
+              guardPtrOrigins.delete(op.dst);
+              selectLocalDefs.add(op.dst);
+              if (canInlineOps && selUses.get(op.dst) === 1) {
+                inlineOps.set(op.dst, op);
+              } else {
+                emitAluOp(op, emitSelectVal);
+                code.localSet(allocSelectTemp(op.dst));
+              }
+              break;
+            default:
+              throw new Error(`Internal WASM compiler error: impure op ${op.kind} in SelectIf`);
+          }
+        }
+
+        const diffCycles = node.thenCycles !== node.elseCycles;
+        const selectCount = node.assigns.length + (diffCycles ? 1 : 0);
+        if (selectCount > 1 && selectCondLocal < 0) {
+          selectCondLocal = allocLocal();
+        }
+        let condComputed = false;
+        const emitSelectCond = (): void => {
+          if (!condComputed) {
+            emitCond(node.condVal, node.cond);
+            if (selectCount > 1) {
+              code.localTee(selectCondLocal);
+            }
+            condComputed = true;
+          } else {
+            code.localGet(selectCondLocal);
+          }
+        };
+
+        for (const a of node.assigns) {
+          const targetLocal =
+            a.target.kind === 'Local'
+              ? a.target.slot === LocalSlot.A
+                ? LOCAL_A
+                : LOCAL_D
+              : promotedBySlot.get(a.target.slot)?.valLocal;
+          if (targetLocal === undefined) {
+            throw new Error(`Internal WASM compiler error: unbound SelectIf target`);
+          }
+          if (a.thenVal !== null) emitSelectVal(a.thenVal);
+          else code.localGet(targetLocal);
+          if (a.elseVal !== null) emitSelectVal(a.elseVal);
+          else code.localGet(targetLocal);
+          emitSelectCond();
+          code.op(WasmOp.SELECT);
+          code.localSet(targetLocal);
+        }
+
+        if (node.thenCycles === 1 && node.elseCycles === 0) {
+          code.localGet(LOCAL_BUDGET);
+          emitSelectCond();
+          code.op(WasmOp.I32_SUB);
+          code.localSet(LOCAL_BUDGET);
+        } else if (diffCycles) {
+          code.localGet(LOCAL_BUDGET);
+          code.i32Const(node.thenCycles);
+          code.i32Const(node.elseCycles);
+          emitSelectCond();
+          code.op(WasmOp.SELECT);
+          code.op(WasmOp.I32_SUB);
+          code.localSet(LOCAL_BUDGET);
+        } else if (node.thenCycles > 0) {
+          code.localGet(LOCAL_BUDGET);
+          code.i32Const(node.thenCycles);
+          code.op(WasmOp.I32_SUB);
+          code.localSet(LOCAL_BUDGET);
+        }
+
+        for (const dst of selectLocalDefs) {
+          valToLocal.delete(dst);
+          constMap.delete(dst);
+          guardPtrOrigins.delete(dst);
+        }
+        break;
+      }
       case 'Guard': {
         const savedConst = new Map(constMap);
         const savedValToLocal = new Map(valToLocal);
@@ -2419,6 +2756,11 @@ function emitRegionBody(
             case 'If':
               preAllocCaseVals(n.thenBranch);
               if (n.elseBranch) preAllocCaseVals(n.elseBranch);
+              break;
+            case 'SelectIf':
+              for (const op of [...n.thenOps, ...n.elseOps]) {
+                if ('dst' in op) getOrAllocValLocal(op.dst);
+              }
               break;
             case 'Guard':
               preAllocCaseVals(n.fastBranch);

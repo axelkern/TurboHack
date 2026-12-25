@@ -237,6 +237,23 @@ export function formatStructuredRegion(structured: StructuredRegion): string {
         }
         lines.push(`${indent}}`);
         break;
+      case 'SelectIf': {
+        const assignDesc = node.assigns
+          .map((a) => {
+            const tgt =
+              a.target.kind === 'Local' ? (a.target.slot === 0 ? 'A' : 'D') : `m${a.target.slot}`;
+            const tStr = a.thenVal !== null ? `v${a.thenVal}` : tgt;
+            const eStr = a.elseVal !== null ? `v${a.elseVal}` : tgt;
+            return `${tgt} = ${tStr} : ${eStr}`;
+          })
+          .join(', ');
+        const opCount = node.thenOps.length + node.elseOps.length;
+        const opsTag = opCount > 0 ? `, ops=${opCount}` : '';
+        lines.push(
+          `${indent}SelectIf(v${node.condVal} ${node.cond}, cyc=${node.thenCycles}/${node.elseCycles}${opsTag}) [${assignDesc}]`,
+        );
+        break;
+      }
       case 'Guard': {
         const conds = node.checks.map((c) => {
           if (c.kind === 'RegEq') {
@@ -345,6 +362,7 @@ function collectDirectExitTargets(
         walk(n.fallbackBranch);
         break;
       case 'Ops':
+      case 'SelectIf':
       case 'Br':
       case 'Break':
       case 'Safepoint':

@@ -52,6 +52,17 @@ export interface PromotedLoopSlot {
   readonly written: boolean;
 }
 
+/** One conditional register or promoted-scalar assignment inside a branchless `SelectIf`. */
+export interface SelectAssign {
+  readonly target:
+    | { readonly kind: 'Local'; readonly slot: LocalSlotId }
+    | { readonly kind: 'Promoted'; readonly slot: number };
+  /** SSA value written when `cond` is true, or `null` to keep the pre-existing value. */
+  readonly thenVal: ValId | null;
+  /** SSA value written when `cond` is false, or `null` to keep the pre-existing value. */
+  readonly elseVal: ValId | null;
+}
+
 /** Target-agnostic structured control-flow AST node. */
 export type StructuredNode =
   | { readonly kind: 'Seq'; readonly nodes: readonly StructuredNode[] }
@@ -76,6 +87,18 @@ export type StructuredNode =
       readonly cond: BranchCond;
       readonly thenBranch: StructuredNode;
       readonly elseBranch: StructuredNode | null;
+    }
+  | {
+      readonly kind: 'SelectIf';
+      readonly condVal: ValId;
+      readonly cond: BranchCond;
+      /** Pure value-producing ops (no writes, memory, or faults) needed for `thenVal`s. */
+      readonly thenOps: readonly IrOp[];
+      /** Pure value-producing ops (no writes, memory, or faults) needed for `elseVal`s. */
+      readonly elseOps: readonly IrOp[];
+      readonly assigns: readonly SelectAssign[];
+      readonly thenCycles: number;
+      readonly elseCycles: number;
     }
   | {
       readonly kind: 'Guard';

@@ -249,6 +249,43 @@ function collectTreeAnalysis(
         }
         lastOpsDefs = new Set<ValId>();
         break;
+      case 'SelectIf': {
+        bumpExt(node.condVal);
+        opsBlockCount++;
+        totalAddCycles += 2;
+        const localDefs = new Set<ValId>();
+        const noteSelUse = (v: ValId): void => {
+          bumpOp(v);
+          if (!localDefs.has(v)) crossBlockVals.add(v);
+        };
+        for (const op of [...node.thenOps, ...node.elseOps]) {
+          switch (op.kind) {
+            case 'Const16':
+            case 'GetLocal':
+            case 'GetGuardBase':
+            case 'GetPromoted':
+              localDefs.add(op.dst);
+              break;
+            case 'AluUnary':
+              noteSelUse(op.src);
+              localDefs.add(op.dst);
+              break;
+            case 'AluBinary':
+              noteSelUse(op.lhs);
+              noteSelUse(op.rhs);
+              localDefs.add(op.dst);
+              break;
+            default:
+              break;
+          }
+        }
+        for (const a of node.assigns) {
+          if (a.thenVal !== null) noteSelUse(a.thenVal);
+          if (a.elseVal !== null) noteSelUse(a.elseVal);
+        }
+        lastOpsDefs = localDefs;
+        break;
+      }
       case 'Guard': {
         const fastStats = collectTreeAnalysis(node.fastBranch, profile);
         const fallbackStats = collectTreeAnalysis(node.fallbackBranch, profile);
@@ -1627,6 +1664,205 @@ export function emitJsRegion(
             : null,
           indent,
         );
+        break;
+      }
+      case 'SelectIf': {
+        const writtenLocals = new Set<number>();
+        const writtenPromoted = new Set<number>();
+        for (const a of node.assigns) {
+          if (a.target.kind === 'Local') writtenLocals.add(a.target.slot);
+          else writtenPromoted.add(a.target.slot);
+        }
+        let writtenPromotedMask = 0;
+        for (const slot of writtenPromoted) writtenPromotedMask |= 1 << slot;
+        const writesA = writtenLocals.has(LocalSlot.A);
+        const writesD = writtenLocals.has(LocalSlot.D);
+        const needsSnapshot = (b: ExprBinding, ownTargetVar: string): boolean => {
+          if (node.assigns.length <= 1 || b.expr === ownTargetVar) return false;
+          if (writesA && b.usesA) return true;
+          if (writesD && b.usesD) return true;
+          return writtenPromotedMask !== 0 && ((b.promotedMask ?? 0) & writtenPromotedMask) !== 0;
+        };
+
+        const emitPureOps = (ops: readonly (typeof node.thenOps)[number][]): void => {
+          for (const op of ops) {
+            switch (op.kind) {
+              case 'Const16':
+                constMap.set(op.dst, op.value);
+                if (stats.hasDispatchLoop && stats.crossBlockVals.has(op.dst)) {
+                  lines.push(`${indent}v${op.dst} = ${op.value};`);
+                }
+                bindings.set(op.dst, {
+                  expr: String(op.value),
+                  simple: true,
+                  depth: 0,
+                  usesA: false,
+                  usesD: false,
+                  epochA: 0,
+                  epochD: 0,
+                });
+                break;
+              case 'GetLocal': {
+                const name = slotVar(op.slot);
+                if (writtenLocals.has(op.slot)) {
+                  emitValAssign(op.dst, name, indent);
+                } else {
+                  bindings.set(op.dst, {
+                    expr: name,
+                    simple: true,
+                    depth: 0,
+                    usesA: op.slot === LocalSlot.A,
+                    usesD: op.slot === LocalSlot.D,
+                    epochA,
+                    epochD,
+                  });
+                }
+                break;
+              }
+              case 'GetGuardBase': {
+                const gVar = guardBaseVars.get(op.ramAddr);
+                if (!gVar) {
+                  throw new Error(`Internal compiler error: unbound guard base RAM[${op.ramAddr}]`);
+                }
+                bindings.set(op.dst, {
+                  expr: gVar,
+                  simple: true,
+                  depth: 0,
+                  usesA: false,
+                  usesD: false,
+                  epochA: 0,
+                  epochD: 0,
+                });
+                break;
+              }
+              case 'GetPromoted': {
+                const mVar = `__m${op.slot}`;
+                if (writtenPromoted.has(op.slot)) {
+                  emitValAssign(op.dst, mVar, indent);
+                } else {
+                  bindings.set(op.dst, {
+                    expr: mVar,
+                    simple: true,
+                    depth: 0,
+                    usesA: false,
+                    usesD: false,
+                    epochA: 0,
+                    epochD: 0,
+                    promotedMask: 1 << op.slot,
+                    promotedDeps: [{ slot: op.slot, epoch: promotedEpochs.get(op.slot) ?? 0 }],
+                  });
+                }
+                break;
+              }
+              case 'AluUnary': {
+                const srcB = getBinding(op.src);
+                const s = wrapArg(srcB.expr, srcB.simple);
+                let expr: string;
+                if (op.op === 'Not') {
+                  expr = `~${s}`;
+                } else if (op.op === 'Neg') {
+                  expr = `(-${s} << 16) >> 16`;
+                } else if (op.op === 'Inc') {
+                  expr = op.noWrap16 ? `(${s} + 1) | 0` : `((${s} + 1) << 16) >> 16`;
+                } else {
+                  expr = op.noWrap16 ? `(${s} - 1) | 0` : `((${s} - 1) << 16) >> 16`;
+                }
+                emitValAssign(op.dst, expr, indent);
+                break;
+              }
+              case 'AluBinary': {
+                const lhsB = getBinding(op.lhs);
+                const rhsB = getBinding(op.rhs);
+                const l = wrapArg(lhsB.expr, lhsB.simple);
+                const r = wrapArg(rhsB.expr, rhsB.simple);
+                const rhsConst = constMap.get(op.rhs);
+                let expr: string;
+                if (op.op === 'Add') {
+                  if (rhsConst !== undefined && rhsConst < 0) {
+                    expr = op.noWrap16
+                      ? `(${l} - ${-rhsConst}) | 0`
+                      : `((${l} - ${-rhsConst}) << 16) >> 16`;
+                  } else {
+                    expr = op.noWrap16 ? `(${l} + ${r}) | 0` : `((${l} + ${r}) << 16) >> 16`;
+                  }
+                } else if (op.op === 'Sub') {
+                  if (rhsConst !== undefined && rhsConst < 0) {
+                    expr = op.noWrap16
+                      ? `(${l} + ${-rhsConst}) | 0`
+                      : `((${l} + ${-rhsConst}) << 16) >> 16`;
+                  } else {
+                    expr = op.noWrap16 ? `(${l} - ${r}) | 0` : `((${l} - ${r}) << 16) >> 16`;
+                  }
+                } else if (op.op === 'And') {
+                  expr = `${l} & ${r}`;
+                } else if (op.op === 'Or') {
+                  expr = `${l} | ${r}`;
+                } else {
+                  const shiftExpr = rhsConst !== undefined ? String(rhsConst & 31) : `(${r} & 31)`;
+                  expr = `((${l} << ${shiftExpr}) << 16) >> 16`;
+                }
+                emitValAssign(op.dst, expr, indent);
+                break;
+              }
+              default:
+                throw new Error(`Internal JS compiler error: impure op ${op.kind} in SelectIf`);
+            }
+          }
+        };
+
+        emitPureOps(node.thenOps);
+        emitPureOps(node.elseOps);
+
+        const condB = getBinding(node.condVal);
+        const condExpr = formatCondExpr(condB.expr, condB.simple, node.cond);
+        const diffCycles = node.thenCycles !== node.elseCycles;
+        const selectCount = node.assigns.length + (diffCycles ? 1 : 0);
+
+        const resolved = node.assigns.map((a) => {
+          const targetVar =
+            a.target.kind === 'Local' ? slotVar(a.target.slot) : `__m${a.target.slot}`;
+          const tBind = a.thenVal !== null ? getBinding(a.thenVal) : null;
+          const eBind = a.elseVal !== null ? getBinding(a.elseVal) : null;
+          let tExpr = tBind ? tBind.expr : targetVar;
+          let eExpr = eBind ? eBind.expr : targetVar;
+          if (tBind && needsSnapshot(tBind, targetVar)) {
+            const tmp = `__sv${nextGuardTmp++}`;
+            lines.push(`${indent}const ${tmp} = ${tExpr};`);
+            tExpr = tmp;
+          }
+          if (eBind && needsSnapshot(eBind, targetVar)) {
+            const tmp = `__sv${nextGuardTmp++}`;
+            lines.push(`${indent}const ${tmp} = ${eExpr};`);
+            eExpr = tmp;
+          }
+          return { a, targetVar, tExpr, eExpr };
+        });
+
+        let cRef = condExpr;
+        if (selectCount > 1) {
+          cRef = `__c${nextGuardTmp++}`;
+          lines.push(`${indent}const ${cRef} = ${condExpr};`);
+        }
+
+        for (const { a, targetVar, tExpr, eExpr } of resolved) {
+          if (tExpr !== eExpr) {
+            lines.push(`${indent}${targetVar} = ${cRef} ? ${tExpr} : ${eExpr};`);
+          } else if (tExpr !== targetVar) {
+            lines.push(`${indent}${targetVar} = ${tExpr};`);
+          }
+          if (a.target.kind === 'Local') {
+            if (a.target.slot === LocalSlot.A) epochA++;
+            else epochD++;
+          } else {
+            promotedEpochs.set(a.target.slot, (promotedEpochs.get(a.target.slot) ?? 0) + 1);
+          }
+        }
+
+        if (diffCycles) {
+          lines.push(`${indent}b = (b - (${cRef} ? ${node.thenCycles} : ${node.elseCycles})) | 0;`);
+        } else if (node.thenCycles > 0) {
+          lines.push(`${indent}b = (b - ${node.thenCycles}) | 0;`);
+        }
         break;
       }
       case 'Guard': {

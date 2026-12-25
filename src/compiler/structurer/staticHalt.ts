@@ -400,6 +400,7 @@ export function markStaticHalts(
         return casesChanged ? { ...node, cases: nextCases } : node;
       }
       case 'Ops':
+      case 'SelectIf':
       case 'Br':
       case 'Break':
       case 'Safepoint':
