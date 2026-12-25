@@ -216,7 +216,7 @@ function runSingleTarget(
   );
   const interpMhz = interpRun.cyclesExecuted / (interpRun.elapsedMs / 1000) / 1_000_000;
 
-  // 2. JS-JIT benchmark (active warmup + background compile + steady-state warmup + measured run)
+  // 2. JS-JIT benchmark (pure demand-driven compilation + steady-state warmup + measured run)
   let jitMhz = 0;
   let compiledPct = 0;
   if (engine === 'all' || engine === 'js') {
@@ -224,9 +224,6 @@ function runSingleTarget(
     jit.onRomLoaded(target.instructions.length);
     restoreLiveSnapshot(cpu, views, snapshot);
     runActiveWorkloadCycles((b) => jit.runCycles(b, false), cpu, views, snapshot, JIT_WARMUP);
-    while (jit.compileBackgroundBatch(64) > 0) {
-      // Drain priority queue so JIT benchmark measures steady-state compiled throughput.
-    }
     restoreLiveSnapshot(cpu, views, snapshot);
     runActiveWorkloadCycles(
       (b) => jit.runCycles(b, false),

@@ -69,11 +69,15 @@ export interface WasmJitRuntimeOptions {
 
 type WasmDispatchFn = (pc: number, a: number, d: number, budget: number) => number;
 
-// Hot-working-set consolidation thresholds for eliminating cross-instance call_indirect overhead.
-const MIN_RELINK_HOT_REGIONS = 8;
+// Two-tier hot-working-set consolidation thresholds for eliminating cross-instance
+// call_indirect overhead without resetting already-TurboFan-hot primary code on small trickles.
+const MIN_FULL_LINK_REGIONS = 8;
 const MAX_RELINK_REGIONS = 4096;
-const RELINK_QUIET_CYCLES = 500_000;
-const RELINK_BURST_MIN_UNLINKED = 128;
+const RELINK_QUIET_CYCLES = 2_000_000;
+const FULL_LINK_BURST_MIN = 256;
+const MAX_FULL_RELINKS = 3;
+const DELTA_BATCH_QUIET_MIN = 16;
+const DELTA_BATCH_BURST_MIN = 128;
 
 // Int32 indices into `views.buffer` starting at `WASM_SCRATCH_OFFSET`.
 const SCRATCH_VRAM_WRITES = 0;
@@ -141,7 +145,8 @@ interface WasmProfileCache {
   readonly guardMissTargets: Map<number, Map<number, number>>;
   readonly prevPicTargets: Map<number, readonly number[]>;
   readonly hotItems: Map<number, WasmRegionBatchItem>;
-  unlinkedHotCount: number;
+  readonly pendingHotPcs: Set<number>;
+  fullRelinkCount: number;
   cyclesSinceLastHotChange: number;
   lastLinkedCount: number;
   compiledWords: number;
@@ -180,6 +185,7 @@ export class WasmJitRuntime {
   guardRecompileCount = 0;
   picRecompileCount = 0;
   hotRelinkCount = 0;
+  deltaBatchLinkCount = 0;
 
   /**
    * Constructs a WASM JIT runtime sharing `wasmMemory` and CPU state with `cpu`.
@@ -237,6 +243,7 @@ export class WasmJitRuntime {
     this.guardRecompileCount = 0;
     this.picRecompileCount = 0;
     this.hotRelinkCount = 0;
+    this.deltaBatchLinkCount = 0;
     this.analysis = analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
@@ -342,7 +349,7 @@ export class WasmJitRuntime {
       return 0;
     }
     const cache = this.caches.get(compileProfileKey(this.getActiveProfile()));
-    if (!cache || cache.unlinkedHotCount === 0) {
+    if (!cache || cache.pendingHotPcs.size === 0) {
       return 0;
     }
     return this.relinkCacheHotRegions(cache);
@@ -564,7 +571,8 @@ export class WasmJitRuntime {
         guardMissTargets: new Map<number, Map<number, number>>(),
         prevPicTargets: new Map<number, readonly number[]>(),
         hotItems: new Map<number, WasmRegionBatchItem>(),
-        unlinkedHotCount: 0,
+        pendingHotPcs: new Set<number>(),
+        fullRelinkCount: 0,
         cyclesSinceLastHotChange: 0,
         lastLinkedCount: 0,
         compiledWords: 0,
@@ -673,42 +681,83 @@ export class WasmJitRuntime {
 
   private recordHotItem(cache: WasmProfileCache, item: WasmRegionBatchItem): void {
     cache.hotItems.set(item.entryPc, item);
-    cache.unlinkedHotCount++;
+    cache.pendingHotPcs.add(item.entryPc);
     cache.cyclesSinceLastHotChange = 0;
   }
 
   private relinkCacheHotRegions(cache: WasmProfileCache): number {
     const count = cache.hotItems.size;
     if (count < 2 || count > MAX_RELINK_REGIONS) {
-      cache.unlinkedHotCount = 0;
+      cache.pendingHotPcs.clear();
       return 0;
     }
     const t0 = performance.now();
     this.instantiateBatch(cache, Array.from(cache.hotItems.values()));
     this.totalCompileTimeMs += performance.now() - t0;
     cache.lastLinkedCount = count;
-    cache.unlinkedHotCount = 0;
+    cache.fullRelinkCount++;
+    cache.pendingHotPcs.clear();
     cache.cyclesSinceLastHotChange = 0;
     this.hotRelinkCount++;
     return count;
   }
 
+  private relinkPendingDeltaBatch(cache: WasmProfileCache): number {
+    const items: WasmRegionBatchItem[] = [];
+    for (const pc of cache.pendingHotPcs) {
+      const item = cache.hotItems.get(pc);
+      if (item) {
+        items.push(item);
+      }
+    }
+    if (items.length < 2) {
+      return 0;
+    }
+    const t0 = performance.now();
+    this.instantiateBatch(cache, items);
+    this.totalCompileTimeMs += performance.now() - t0;
+    cache.pendingHotPcs.clear();
+    cache.cyclesSinceLastHotChange = 0;
+    this.deltaBatchLinkCount++;
+    return items.length;
+  }
+
   private maybeRelinkHotRegions(cache: WasmProfileCache): void {
-    if (
-      cache.unlinkedHotCount === 0 ||
-      cache.hotItems.size < MIN_RELINK_HOT_REGIONS ||
-      cache.hotItems.size > MAX_RELINK_REGIONS
-    ) {
+    const pending = cache.pendingHotPcs.size;
+    if (pending === 0) {
       return;
     }
-    const quietThreshold = Math.max(MIN_RELINK_HOT_REGIONS, cache.lastLinkedCount >>> 3);
-    const burstThreshold = Math.max(RELINK_BURST_MIN_UNLINKED, cache.lastLinkedCount >>> 1);
+    const totalHot = cache.hotItems.size;
+    const quiet = cache.cyclesSinceLastHotChange >= RELINK_QUIET_CYCLES;
+
+    // Tier 1: Full primary consolidation on initial set or major >= 50% growth (capped at MAX_FULL_RELINKS).
+    const canFullLink =
+      totalHot >= MIN_FULL_LINK_REGIONS &&
+      totalHot <= MAX_RELINK_REGIONS &&
+      cache.fullRelinkCount < MAX_FULL_RELINKS;
+    if (canFullLink) {
+      const fullQuietThreshold =
+        cache.lastLinkedCount === 0
+          ? MIN_FULL_LINK_REGIONS
+          : Math.max(MIN_FULL_LINK_REGIONS, cache.lastLinkedCount >>> 1);
+      const fullBurstThreshold = Math.max(FULL_LINK_BURST_MIN, cache.lastLinkedCount);
+      if ((quiet && pending >= fullQuietThreshold) || pending >= fullBurstThreshold) {
+        this.relinkCacheHotRegions(cache);
+        return;
+      }
+      if (pending >= fullQuietThreshold) {
+        // Accumulating a major working-set shift; wait for quiet window or full burst instead of preempting with a delta batch.
+        return;
+      }
+    }
+
+    // Tier 2: Non-destructive delta-batch consolidation once a primary module exists.
     if (
-      (cache.unlinkedHotCount >= quietThreshold &&
-        cache.cyclesSinceLastHotChange >= RELINK_QUIET_CYCLES) ||
-      cache.unlinkedHotCount >= burstThreshold
+      cache.lastLinkedCount > 0 &&
+      pending <= MAX_RELINK_REGIONS &&
+      ((quiet && pending >= DELTA_BATCH_QUIET_MIN) || pending >= DELTA_BATCH_BURST_MIN)
     ) {
-      this.relinkCacheHotRegions(cache);
+      this.relinkPendingDeltaBatch(cache);
     }
   }
 

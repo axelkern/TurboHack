@@ -583,23 +583,183 @@ describe('WasmJitRuntime', () => {
 
     // Phase 0: runs on demand (no compileBackgroundBatch call!), consolidates after quiet window.
     expect(h.wasmJit.hotRelinkCount).toBe(0);
-    h.refCpu.runCycles(800_000, false);
-    const p0Res = h.wasmJit.runCycles(800_000, true);
+    expect(h.wasmJit.deltaBatchLinkCount).toBe(0);
+    h.refCpu.runCycles(2_500_000, false);
+    const p0Res = h.wasmJit.runCycles(2_500_000, true);
     expect(p0Res.fault).toBeNull();
     expect(h.wasmJit.hotRelinkCount).toBeGreaterThanOrEqual(1);
+    expect(h.wasmJit.deltaBatchLinkCount).toBe(0);
     assertMatches(h.refCpu, h.wasmCpu, 'relink-phase0');
 
-    // Phase 1: switches to 10 previously uncompiled handlers and triggers re-consolidation.
+    // Phase 1: switches to 10 previously uncompiled handlers (~91% growth) and triggers full re-consolidation.
     const relinksAfterP0 = h.wasmJit.hotRelinkCount;
     h.refViews.ram[0] = 1;
     h.wasmViews.ram[0] = 1;
-    h.refCpu.runCycles(800_000, false);
-    const p1Res = h.wasmJit.runCycles(800_000, true);
+    h.refCpu.runCycles(2_500_000, false);
+    const p1Res = h.wasmJit.runCycles(2_500_000, true);
     expect(p1Res.fault).toBeNull();
     expect(h.wasmJit.hotRelinkCount).toBeGreaterThan(relinksAfterP0);
+    expect(h.wasmJit.deltaBatchLinkCount).toBe(0);
     assertMatches(h.refCpu, h.wasmCpu, 'relink-phase1');
 
     // Manual relinkHotRegions() is a clean no-op when nothing is pending.
+    expect(h.wasmJit.relinkHotRegions()).toBe(0);
+  });
+
+  it('packs smaller late working-set additions into a delta batch without wiping the primary module', () => {
+    const p0Count = 44;
+    const p1Count = 18;
+    const romLines: string[] = [
+      '(MAIN)',
+      '@R0',
+      'D=M',
+      '@PHASE1',
+      'D;JNE',
+      '@R1',
+      'D=M',
+      '@500',
+      'A=D+A',
+      'A=M',
+      '0;JMP',
+      '(PHASE1)',
+      '@R1',
+      'D=M',
+      '@600',
+      'A=D+A',
+      'A=M',
+      '0;JMP',
+    ];
+    for (let i = 0; i < p0Count; i++) {
+      romLines.push(
+        `(P0_${i})`,
+        `@${20 + i}`,
+        'M=M+1',
+        '@R1',
+        'MD=M+1',
+        `@${p0Count}`,
+        'D=D-A',
+        `@P0_OK_${i}`,
+        'D;JLT',
+        '@R1',
+        'M=0',
+        `(P0_OK_${i})`,
+        '@MAIN',
+        '0;JMP',
+      );
+    }
+    for (let i = 0; i < p1Count; i++) {
+      romLines.push(
+        `(P1_${i})`,
+        `@${120 + i}`,
+        'M=M+1',
+        '@R1',
+        'MD=M+1',
+        `@${p1Count}`,
+        'D=D-A',
+        `@P1_OK_${i}`,
+        'D;JLT',
+        '@R1',
+        'M=0',
+        `(P1_OK_${i})`,
+        '@MAIN',
+        '0;JMP',
+      );
+    }
+
+    const h = makeHarness(romLines.join('\n'));
+    for (let i = 0; i < p0Count; i++) {
+      const pc = h.rom.symbols.get(`P0_${i}`) ?? 0;
+      h.refViews.ram[500 + i] = pc;
+      h.wasmViews.ram[500 + i] = pc;
+    }
+    for (let i = 0; i < p1Count; i++) {
+      const pc = h.rom.symbols.get(`P1_${i}`) ?? 0;
+      h.refViews.ram[600 + i] = pc;
+      h.wasmViews.ram[600 + i] = pc;
+    }
+
+    h.refCpu.runCycles(2_500_000, false);
+    const p0Res = h.wasmJit.runCycles(2_500_000, true);
+    expect(p0Res.fault).toBeNull();
+    expect(h.wasmJit.hotRelinkCount).toBe(1);
+    expect(h.wasmJit.deltaBatchLinkCount).toBe(0);
+    assertMatches(h.refCpu, h.wasmCpu, 'delta-phase0');
+
+    // Phase 1 adds 18 handlers (< 50% of ~45 primary regions, >= 16 delta quiet threshold).
+    h.refViews.ram[0] = 1;
+    h.wasmViews.ram[0] = 1;
+    h.refViews.ram[1] = 0;
+    h.wasmViews.ram[1] = 0;
+    h.refCpu.runCycles(2_500_000, false);
+    const p1Res = h.wasmJit.runCycles(2_500_000, true);
+    expect(p1Res.fault).toBeNull();
+    expect(h.wasmJit.hotRelinkCount).toBe(1);
+    expect(h.wasmJit.deltaBatchLinkCount).toBe(1);
+    expect(h.wasmJit.relinkHotRegions()).toBe(0);
+    assertMatches(h.refCpu, h.wasmCpu, 'delta-phase1');
+  });
+
+  it('caps full primary relinks at 3 and routes subsequent large waves into delta batches', () => {
+    const phaseCounts = [10, 12, 16, 24];
+    const tableBases = [500, 600, 700, 800];
+    const counterBases = [20, 120, 220, 320];
+    const romLines: string[] = ['(MAIN)'];
+    for (let p = 0; p < phaseCounts.length; p++) {
+      if (p < phaseCounts.length - 1) {
+        romLines.push('@R0', 'D=M', `@${p}`, 'D=D-A', `@PHASE_${p}`, 'D;JEQ');
+      } else {
+        romLines.push(`@PHASE_${p}`, '0;JMP');
+      }
+    }
+    for (let p = 0; p < phaseCounts.length; p++) {
+      const count = phaseCounts[p] ?? 0;
+      const tableBase = tableBases[p] ?? 0;
+      const counterBase = counterBases[p] ?? 0;
+      romLines.push(`(PHASE_${p})`, '@R1', 'D=M', `@${tableBase}`, 'A=D+A', 'A=M', '0;JMP');
+      for (let i = 0; i < count; i++) {
+        romLines.push(
+          `(P${p}_${i})`,
+          `@${counterBase + i}`,
+          'M=M+1',
+          '@R1',
+          'MD=M+1',
+          `@${count}`,
+          'D=D-A',
+          `@P${p}_OK_${i}`,
+          'D;JLT',
+          '@R1',
+          'M=0',
+          `(P${p}_OK_${i})`,
+          '@MAIN',
+          '0;JMP',
+        );
+      }
+    }
+
+    const h = makeHarness(romLines.join('\n'));
+    for (let p = 0; p < phaseCounts.length; p++) {
+      const count = phaseCounts[p] ?? 0;
+      const tableBase = tableBases[p] ?? 0;
+      for (let i = 0; i < count; i++) {
+        const pc = h.rom.symbols.get(`P${p}_${i}`) ?? 0;
+        h.refViews.ram[tableBase + i] = pc;
+        h.wasmViews.ram[tableBase + i] = pc;
+      }
+    }
+
+    for (let p = 0; p < phaseCounts.length; p++) {
+      h.refViews.ram[0] = p;
+      h.wasmViews.ram[0] = p;
+      h.refViews.ram[1] = 0;
+      h.wasmViews.ram[1] = 0;
+      h.refCpu.runCycles(2_500_000, false);
+      const res = h.wasmJit.runCycles(2_500_000, true);
+      expect(res.fault).toBeNull();
+      assertMatches(h.refCpu, h.wasmCpu, `relink-cap-phase${p}`);
+    }
+
+    expect(h.wasmJit.hotRelinkCount).toBe(3);
+    expect(h.wasmJit.deltaBatchLinkCount).toBeGreaterThanOrEqual(1);
     expect(h.wasmJit.relinkHotRegions()).toBe(0);
   });
 

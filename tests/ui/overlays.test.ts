@@ -14,6 +14,7 @@ import {
 } from '../../src/engine/memory/memoryLayout.js';
 import {
   classifyPacedSpeed,
+  formatCompiledCoverageTooltip,
   formatCycleCount,
   formatCycleCountTooltip,
   formatDisplayFps,
@@ -238,5 +239,20 @@ describe('overlay formatters', () => {
     expect(formatWarningBadge(1_500)).toBe('1.5k warn');
     expect(formatWarningBadge(2_400_000)).toBe('2.4M warn');
     expect(formatWarningBadge(MAX_INT32_WARNINGS)).toBe('2.1B+ warn');
+  });
+
+  it('formats active on-demand compiled ROM coverage tooltips with clamping', () => {
+    expect(formatCompiledCoverageTooltip(0, 0)).toBe(
+      'ROM words compiled on demand as executed (unreached cold code is not precompiled)',
+    );
+    expect(formatCompiledCoverageTooltip(1_234, 16_000)).toBe(
+      '1,234 / 16,000 ROM words compiled on demand as executed (unreached cold code is not precompiled)',
+    );
+    expect(formatCompiledCoverageTooltip(-5, 100)).toBe(
+      '0 / 100 ROM words compiled on demand as executed (unreached cold code is not precompiled)',
+    );
+    expect(formatCompiledCoverageTooltip(150, 100)).toBe(
+      '100 / 100 ROM words compiled on demand as executed (unreached cold code is not precompiled)',
+    );
   });
 });

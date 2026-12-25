@@ -832,14 +832,10 @@ function runSabLoop(): void {
         publishSafepointPollCycles(nextPollCycles);
       }
     }
-    // WASM JIT compiles purely on demand and consolidates hot regions automatically.
-    const compiled =
-      !result.fault && !result.suspectHalt && isJsJitActive
-        ? (jit?.compileBackgroundBatch(4) ?? 0)
-        : 0;
-    const afterMs = shouldTimeExec && compiled === 0 ? execEndMs : performance.now();
+    // Both JS-JIT and WASM-JIT compile purely on demand (WASM consolidates hot regions automatically).
+    const afterMs = shouldTimeExec ? execEndMs : performance.now();
     const sliceExecMs = Math.max(0, shouldTimeExec ? execEndMs - execStartMs : afterMs - nowMs);
-    // Align Max-mode activeExecMs with wall time (including background JIT compile, excluding host probes).
+    // Align Max-mode activeExecMs with wall time (excluding host probes).
     activeExecMs += targetHz <= 0 ? Math.max(0, afterMs - nowMs) : sliceExecMs;
 
     if (result.fault) {
@@ -1086,9 +1082,6 @@ function runFallbackTick(): void {
         wasmJit?.setSafepointPollCycles(nextPollCycles);
         publishSafepointPollCycles(nextPollCycles);
       }
-    }
-    if (!result.fault && !result.suspectHalt && isJsJitActive) {
-      jit?.compileBackgroundBatch(4);
     }
     if (result.fault) {
       halted = false;

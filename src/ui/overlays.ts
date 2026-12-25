@@ -7,7 +7,8 @@
  * classifyPacedSpeed(), formatPeakFrequency(), formatHudPeakFrequency(), formatPeakFrequencyTooltip(),
  * formatDisplayFps(), formatDisplayFpsTooltip(), formatExecutionMode(), formatSafepointQuantum(),
  * formatHostClock(), formatHostClockTooltip(), formatHostCyclesPerGuest(),
- * formatHostCyclesPerGuestTooltip(), formatWarningCount(), formatWarningBadge().
+ * formatHostCyclesPerGuestTooltip(), formatCompiledCoverageTooltip(), formatWarningCount(),
+ * formatWarningBadge().
  * Usage: const huds = new HudOverlayController(onClose); huds.updateCpuHud(snap, rom);
  */
 
@@ -340,6 +341,18 @@ export function formatHostCyclesPerGuestTooltip(
   return `Estimated from ${hostText} host clock ÷ ${burstText} active burst speed (excludes pacing sleeps, so it stays accurate when throttled).${lowNote}`;
 }
 
+/** Formats the hover tooltip explaining on-demand active-code ROM compilation coverage. */
+export function formatCompiledCoverageTooltip(compiledWords: number, totalWords: number): string {
+  const suffix =
+    'ROM words compiled on demand as executed (unreached cold code is not precompiled)';
+  if (totalWords <= 0) {
+    return suffix;
+  }
+  const total = Math.trunc(totalWords);
+  const clamped = Math.max(0, Math.min(total, Math.trunc(compiledWords)));
+  return `${clamped.toLocaleString('en-US')} / ${total.toLocaleString('en-US')} ${suffix}`;
+}
+
 function makeDraggable(
   panel: HTMLElement,
   handle: HTMLElement,
@@ -510,6 +523,13 @@ export class HudOverlayController {
           ? ((snap.compiledRomWords * 100) / snap.totalRomWords).toFixed(0)
           : '0';
       setText(this.compiledEl, `${pct}%`);
+      const compiledTitle = formatCompiledCoverageTooltip(
+        snap.compiledRomWords,
+        snap.totalRomWords,
+      );
+      if (this.compiledEl.title !== compiledTitle) {
+        this.compiledEl.title = compiledTitle;
+      }
       const isJitMode =
         snap.actualMode === ExecutionMode.JS_JIT ||
         snap.actualMode === ExecutionMode.WASM_JIT ||
