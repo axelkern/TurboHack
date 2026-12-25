@@ -233,4 +233,46 @@ describe('wasmEncoder', () => {
     const f = inst.exports.f as (x: number) => number;
     expect(f(23)).toBe(123);
   });
+
+  it('encodes direct return_call tail calls into valid executable modules when supported', () => {
+    if (!detectWasmCapabilities().tailCall) {
+      return;
+    }
+    const fnType = encodeFuncType([WasmValType.I32], [WasmValType.I32]);
+    const typeSec = encodeSection(WasmSectionId.TYPE, encodeVec([fnType]));
+    const funcSec = encodeSection(WasmSectionId.FUNCTION, new Uint8Array([2, 0, 0]));
+    const exportSec = encodeSection(
+      WasmSectionId.EXPORT,
+      encodeVec([encodeFuncExport('entry', 0)]),
+    );
+
+    const caller = new WasmCodeWriter(16);
+    caller.localGet(0);
+    caller.i32Const(10);
+    caller.op(WasmOp.I32_ADD);
+    caller.returnCall(1);
+    caller.end();
+
+    const callee = new WasmCodeWriter(16);
+    callee.localGet(0);
+    callee.i32Const(5);
+    callee.op(WasmOp.I32_ADD);
+    callee.end();
+
+    const codeSec = encodeSection(
+      WasmSectionId.CODE,
+      encodeVec([
+        encodeFunctionBody(0, caller.toUint8Array()),
+        encodeFunctionBody(0, callee.toUint8Array()),
+      ]),
+    );
+    const bytes = encodeWasmModule([typeSec, funcSec, exportSec, codeSec]);
+    expect(WebAssembly.validate(bytes as BufferSource)).toBe(true);
+    expect(bytes.includes(WasmOp.RETURN_CALL)).toBe(true);
+
+    const mod = new WebAssembly.Module(bytes as BufferSource);
+    const inst = new WebAssembly.Instance(mod);
+    const entry = inst.exports.entry as (x: number) => number;
+    expect(entry(27)).toBe(42);
+  });
 });

@@ -81,6 +81,7 @@ export interface WasmRegionBatchItem {
 export interface WasmBatchOptions {
   readonly isSharedMemory: boolean;
   readonly useTailCalls: boolean;
+  readonly enableDirectCalls?: boolean;
 }
 
 // Fixed parameter local indices matching Type 0: (pc, a, d, budget) -> (tagPc, a, d, remBudget).
@@ -294,6 +295,7 @@ function emitRegionBody(
   item: WasmRegionBatchItem,
   useTailCalls: boolean,
   importIndices: WasmBatchImportIndices,
+  directTargetFuncIdx: ReadonlyMap<number, number> | null,
 ): Uint8Array {
   const { entryPc, structured, profile, emitOptions } = item;
   const isWarnMode = profile.illegalAccessMode === IllegalAccessMode.WARN;
@@ -594,12 +596,17 @@ function emitRegionBody(
       code.ifVoid();
       pushFrame({ kind: 'if' });
       if (useTailCalls) {
+        const directFuncIdx = directTargetFuncIdx?.get(nextPc);
         code.i32Const(nextPc);
         emitColdA(cold);
         emitColdD(cold);
         code.localGet(budgetLocal);
-        code.i32Const(nextPc);
-        code.returnCallIndirect(0, 0);
+        if (directFuncIdx !== undefined) {
+          code.returnCall(directFuncIdx);
+        } else {
+          code.i32Const(nextPc);
+          code.returnCallIndirect(0, 0);
+        }
       } else {
         emitTaggedReturn(WasmExitTag.CHAIN, nextPc, -1, cold, budgetLocal);
       }
@@ -1801,7 +1808,8 @@ export function emitWasmRegionBatch(
   const seenPcs = new Set<number>();
   const funcTypeIndices: Uint8Array[] = [];
   const elemSegments: Uint8Array[] = [];
-  const bodies: Uint8Array[] = [];
+  const useDirectCalls = options.useTailCalls && options.enableDirectCalls !== false;
+  const directTargetFuncIdx = useDirectCalls ? new Map<number, number>() : null;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -1814,9 +1822,18 @@ export function emitWasmRegionBatch(
       throw new RangeError(`Duplicate WASM region entry PC in batch: ${pc}`);
     }
     seenPcs.add(pc);
+    const funcIdx = nextImportFuncIdx + i;
     funcTypeIndices.push(new Uint8Array([0]));
-    elemSegments.push(encodeActiveElemSegment(pc, [nextImportFuncIdx + i]));
-    bodies.push(emitRegionBody(item, options.useTailCalls, importIndices));
+    elemSegments.push(encodeActiveElemSegment(pc, [funcIdx]));
+    // Exclude PROFILING targets so callers keep dispatching via env.tbl until PIC finishes.
+    if (directTargetFuncIdx && item.emitOptions?.profileIndirectExits !== true) {
+      directTargetFuncIdx.set(pc, funcIdx);
+    }
+  }
+
+  const bodies: Uint8Array[] = [];
+  for (const item of items) {
+    bodies.push(emitRegionBody(item, options.useTailCalls, importIndices, directTargetFuncIdx));
   }
 
   const typeSec = encodeSection(WasmSectionId.TYPE, encodeVec(types));

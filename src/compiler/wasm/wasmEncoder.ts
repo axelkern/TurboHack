@@ -46,6 +46,7 @@ export const WasmOp = {
   RETURN: 0x0f,
   CALL: 0x10,
   CALL_INDIRECT: 0x11,
+  RETURN_CALL: 0x12,
   RETURN_CALL_INDIRECT: 0x13,
   DROP: 0x1a,
   SELECT: 0x1b,
@@ -306,13 +307,19 @@ export class WasmCodeWriter extends WasmByteWriter {
     this.writeUleb128(tableIdx);
   }
 
-  /** Emits tail-call `return_call_indirect typeIdx tableIdx`. */
   /** Emits `call funcIdx`. */
   call(funcIdx: number): void {
     this.writeByte(WasmOp.CALL);
     this.writeUleb128(funcIdx);
   }
 
+  /** Emits tail-call `return_call funcIdx`. */
+  returnCall(funcIdx: number): void {
+    this.writeByte(WasmOp.RETURN_CALL);
+    this.writeUleb128(funcIdx);
+  }
+
+  /** Emits tail-call `return_call_indirect typeIdx tableIdx`. */
   returnCallIndirect(typeIdx: number, tableIdx = 0): void {
     this.writeByte(WasmOp.RETURN_CALL_INDIRECT);
     this.writeUleb128(typeIdx);

@@ -7,7 +7,14 @@
 
 import { describe, expect, it } from 'vitest';
 import { emitWasmRegionBatch } from '../../src/compiler/wasm/wasmEmitter.js';
+import {
+  detectWasmCapabilities,
+  WasmOp,
+  WasmSectionId,
+} from '../../src/compiler/wasm/wasmEncoder.js';
 import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
+import { analyzeRom } from '../../src/compiler/analyzer/staticAnalyzer.js';
+import { compileRegion } from '../../src/compiler/pipeline.js';
 import { makeCompileProfile } from '../../src/compiler/profile.js';
 import type { StructuredRegion } from '../../src/compiler/structurer/structuredIr.js';
 import { enqueuePasteSlice } from '../../src/engine/memory/controlProtocol.js';
@@ -1075,5 +1082,298 @@ describe('WasmJitRuntime', () => {
       wasmJit.onPluginsConfigChanged();
       expect(wasmJit.getCompiledWordCount()).toBe(0);
     }
+  });
+
+  it('emits direct return_call with proper import offsets, excludes PROFILING targets, and respects enableDirectCalls', () => {
+    if (!detectWasmCapabilities().tailCall) {
+      return;
+    }
+
+    const extractCodeSection = (bytes: Uint8Array): Uint8Array => {
+      let off = 8; // magic + version
+      const readUleb = (): number => {
+        let result = 0;
+        let shift = 0;
+        while (off < bytes.length) {
+          const b = bytes[off++] ?? 0;
+          result |= (b & 0x7f) << shift;
+          if ((b & 0x80) === 0) break;
+          shift += 7;
+        }
+        return result >>> 0;
+      };
+      while (off < bytes.length) {
+        const secId = bytes[off++] ?? 0;
+        const size = readUleb();
+        if (secId === WasmSectionId.CODE) {
+          return bytes.subarray(off, off + size);
+        }
+        off += size;
+      }
+      return new Uint8Array();
+    };
+
+    const hasReturnCallTo = (codeBytes: Uint8Array, expectedFuncIdx: number): boolean => {
+      for (let i = 0; i + 1 < codeBytes.length; i++) {
+        if (codeBytes[i] === WasmOp.RETURN_CALL && codeBytes[i + 1] === expectedFuncIdx) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Region A (PC 0) exits directly to Region B (PC 4), keeping two distinct regions.
+    const rom = assembleHackAsm(
+      `
+      @R0
+      D=M
+      @TARGET
+      0;JMP
+      (TARGET)
+      @R1
+      M=D
+      (DONE)
+      @DONE
+      0;JMP
+      `,
+      'direct-return-call',
+    );
+    const analysis = analyzeRom(rom.instructions, rom.instructions.length);
+
+    for (const cfg of [
+      {
+        label: 'ignore',
+        mode: IllegalAccessMode.IGNORE,
+        plugins: false,
+        expectedCalleeIdx: 1,
+      },
+      {
+        label: 'warn',
+        mode: IllegalAccessMode.WARN,
+        plugins: false,
+        expectedCalleeIdx: 2,
+      },
+      {
+        label: 'plugins',
+        mode: IllegalAccessMode.IGNORE,
+        plugins: true,
+        expectedCalleeIdx: 3,
+      },
+      {
+        label: 'warn+plugins',
+        mode: IllegalAccessMode.WARN,
+        plugins: true,
+        expectedCalleeIdx: 4,
+      },
+    ] as const) {
+      const profile = makeCompileProfile(cfg.mode, false, false, false, true, false, cfg.plugins);
+      const regA = compileRegion(rom.instructions, rom.instructions.length, analysis, 0, profile, {
+        planOptions: { maxAcyclicBlocks: 1, maxContinuationHops: 0, enableLinearFusion: false },
+      });
+      const regB = compileRegion(rom.instructions, rom.instructions.length, analysis, 4, profile, {
+        planOptions: { maxAcyclicBlocks: 1, maxContinuationHops: 0, enableLinearFusion: false },
+      });
+      const items = [
+        { entryPc: 0, structured: regA.structured, profile },
+        { entryPc: 4, structured: regB.structured, profile },
+      ];
+
+      const directBytes = emitWasmRegionBatch(items, {
+        isSharedMemory: false,
+        useTailCalls: true,
+      });
+      expect(WebAssembly.validate(directBytes as BufferSource), cfg.label).toBe(true);
+      expect(
+        hasReturnCallTo(extractCodeSection(directBytes), cfg.expectedCalleeIdx),
+        `${cfg.label}: expected return_call ${cfg.expectedCalleeIdx}`,
+      ).toBe(true);
+
+      // Disabling direct calls emits zero return_call opcodes.
+      const indirectBytes = emitWasmRegionBatch(items, {
+        isSharedMemory: false,
+        useTailCalls: true,
+        enableDirectCalls: false,
+      });
+      expect(WebAssembly.validate(indirectBytes as BufferSource), `${cfg.label} indirect`).toBe(
+        true,
+      );
+      expect(
+        extractCodeSection(indirectBytes).includes(WasmOp.RETURN_CALL),
+        `${cfg.label}: indirect should not emit return_call`,
+      ).toBe(false);
+
+      // Disabling tail calls emits zero return_call opcodes.
+      const loopBytes = emitWasmRegionBatch(items, {
+        isSharedMemory: false,
+        useTailCalls: false,
+      });
+      expect(WebAssembly.validate(loopBytes as BufferSource), `${cfg.label} loop`).toBe(true);
+      expect(
+        extractCodeSection(loopBytes).includes(WasmOp.RETURN_CALL),
+        `${cfg.label}: loop mode should not emit return_call`,
+      ).toBe(false);
+
+      // Marking target B as PROFILING excludes B from direct return_call targets.
+      const profilingItems = [
+        { entryPc: 0, structured: regA.structured, profile },
+        {
+          entryPc: 4,
+          structured: regB.structured,
+          profile,
+          emitOptions: { profileIndirectExits: true },
+        },
+      ];
+      const profBytes = emitWasmRegionBatch(profilingItems, {
+        isSharedMemory: false,
+        useTailCalls: true,
+      });
+      expect(WebAssembly.validate(profBytes as BufferSource), `${cfg.label} profiling`).toBe(true);
+      expect(
+        hasReturnCallTo(extractCodeSection(profBytes), cfg.expectedCalleeIdx),
+        `${cfg.label}: profiling target must remain indirect`,
+      ).toBe(false);
+    }
+
+    // End-to-end execution parity comparing direct return_call vs forceDisableDirectCalls vs Interpreter.
+    const refAlloc = createSharedMemory(false);
+    const refViews = attachMemoryViews(refAlloc.buffer, false);
+    const directAlloc = createSharedMemory(false);
+    const directViews = attachMemoryViews(directAlloc.buffer, false);
+    const indAlloc = createSharedMemory(false);
+    const indViews = attachMemoryViews(indAlloc.buffer, false);
+    if (!directAlloc.wasmMemory || !indAlloc.wasmMemory) {
+      throw new Error('Expected wasmMemory');
+    }
+
+    const refCpu = new HackInterpreter(refViews);
+    const directCpu = new HackInterpreter(directViews);
+    const indCpu = new HackInterpreter(indViews);
+    const directWasm = new WasmJitRuntime(directViews, directCpu, directAlloc.wasmMemory, {
+      maxAcyclicBlocks: 1,
+      maxContinuationHops: 0,
+      enableLinearFusion: false,
+    });
+    const indWasm = new WasmJitRuntime(
+      indViews,
+      indCpu,
+      indAlloc.wasmMemory,
+      { maxAcyclicBlocks: 1, maxContinuationHops: 0, enableLinearFusion: false },
+      { forceDisableDirectCalls: true },
+    );
+    expect(directWasm.isDirectCallActive()).toBe(true);
+    expect(indWasm.isDirectCallActive()).toBe(false);
+
+    refCpu.loadRom(rom.instructions);
+    directCpu.loadRom(rom.instructions);
+    indCpu.loadRom(rom.instructions);
+    refViews.ram[0] = 77;
+    directViews.ram[0] = 77;
+    indViews.ram[0] = 77;
+    directWasm.onRomLoaded(rom.instructions.length);
+    indWasm.onRomLoaded(rom.instructions.length);
+
+    directWasm.runCycles(20, false);
+    expect(directWasm.relinkHotRegions()).toBeGreaterThanOrEqual(2);
+    directWasm.runCycles(500, false);
+    indWasm.runCycles(520, false);
+    refCpu.runCycles(520, false);
+
+    assertMatches(refCpu, directCpu, 'direct return_call vs interp');
+    assertMatches(refCpu, indCpu, 'forceDisableDirectCalls vs interp');
+  });
+
+  it('refreshes direct-linked callers after a guarded callee hits GUARD_FALLBACK and recompiles', () => {
+    if (!detectWasmCapabilities().tailCall) {
+      return;
+    }
+
+    // Main loop (PC 0) calls a guarded pointer callee (PC 6). After relinking, mutate R1
+    // to force GUARD_FALLBACK recompilation of the callee and verify bit-/cycle-exact parity.
+    const rom = assembleHackAsm(
+      `
+      @100
+      D=A
+      @R1
+      M=D
+      @200
+      D=A
+      @R2
+      M=D
+      (CALLER)
+      @R0
+      M=M+1
+      @CALLEE
+      0;JMP
+      (CALLEE)
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=M+D
+      @R1
+      M=M+1
+      @R0
+      D=M
+      @CALLER
+      D;JGT
+      (DONE)
+      @DONE
+      0;JMP
+      `,
+      'direct-stale-refresh',
+    );
+
+    const run = (disableDirect: boolean): HackInterpreter => {
+      const alloc = createSharedMemory(false);
+      const views = attachMemoryViews(alloc.buffer, false);
+      if (!alloc.wasmMemory) throw new Error('Expected wasmMemory');
+      const cpu = new HackInterpreter(views);
+      const wasm = new WasmJitRuntime(
+        views,
+        cpu,
+        alloc.wasmMemory,
+        { maxAcyclicBlocks: 1, maxContinuationHops: 0, enableLinearFusion: false },
+        { forceDisableDirectCalls: disableDirect },
+      );
+      cpu.loadRom(rom.instructions);
+      wasm.onRomLoaded(rom.instructions.length);
+      views.ram[100] = 3;
+      views.ram[101] = 4;
+      views.ram[200] = 10;
+
+      // Phase 1: compile & hot-link caller + callee while R1 is in pure RAM [100..101].
+      wasm.runCycles(40, true);
+      wasm.relinkHotRegions();
+      // Phase 2: push R1 past the initial guarded range to trigger GUARD_FALLBACK recompilation.
+      views.ram[1] = 1500;
+      views.ram[1500] = 5;
+      wasm.runCycles(500, true);
+      // Phase 3: run past the quiet window so stale direct callers refresh cleanly.
+      views.ram[1] = 2500;
+      views.ram[2500] = 9;
+      wasm.runCycles(3_000_000, true);
+      return cpu;
+    };
+
+    const refAlloc = createSharedMemory(false);
+    const refViews = attachMemoryViews(refAlloc.buffer, false);
+    const refCpu = new HackInterpreter(refViews);
+    refCpu.loadRom(rom.instructions);
+    refViews.ram[100] = 3;
+    refViews.ram[101] = 4;
+    refViews.ram[200] = 10;
+    refCpu.runCycles(40, false);
+    refViews.ram[1] = 1500;
+    refViews.ram[1500] = 5;
+    refCpu.runCycles(500, false);
+    refViews.ram[1] = 2500;
+    refViews.ram[2500] = 9;
+    refCpu.runCycles(3_000_000, false);
+
+    const directCpu = run(false);
+    const indirectCpu = run(true);
+    assertMatches(refCpu, directCpu, 'stale-refresh direct vs interp');
+    assertMatches(refCpu, indirectCpu, 'stale-refresh indirect vs interp');
   });
 });

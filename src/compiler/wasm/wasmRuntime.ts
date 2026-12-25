@@ -76,6 +76,7 @@ import { detectWasmCapabilities } from './wasmEncoder.js';
 /** Optional runtime configuration flags for `WasmJitRuntime` (testing & plugin dispatch). */
 export interface WasmJitRuntimeOptions {
   readonly forceDisableTailCalls?: boolean;
+  readonly forceDisableDirectCalls?: boolean;
   readonly mmioBus?: MmioBus | null;
 }
 
@@ -88,6 +89,7 @@ const MAX_RELINK_REGIONS = 4096;
 const RELINK_QUIET_CYCLES = 2_000_000;
 const FULL_LINK_BURST_MIN = 256;
 const MAX_FULL_RELINKS = 3;
+const MAX_STALE_RELINKS = 2;
 const DELTA_BATCH_QUIET_MIN = 16;
 const DELTA_BATCH_BURST_MIN = 128;
 
@@ -161,6 +163,10 @@ interface WasmProfileCache {
   readonly prevPicTargets: Map<number, readonly number[]>;
   readonly hotItems: Map<number, WasmRegionBatchItem>;
   readonly pendingHotPcs: Set<number>;
+  readonly directLinkedPcs: Set<number>;
+  directTargetsDirty: boolean;
+  staleRelinkCount: number;
+  staleGuardFallbackHits: number;
   fullRelinkCount: number;
   cyclesSinceLastHotChange: number;
   lastLinkedCount: number;
@@ -186,6 +192,7 @@ export class WasmJitRuntime {
   private readonly wasmMemory: WebAssembly.Memory;
   private readonly isSharedMemory: boolean;
   private readonly useTailCalls: boolean;
+  private readonly enableDirectCalls: boolean;
   private readonly scratch: Int32Array;
   private readonly caches = new Map<number, WasmProfileCache>();
 
@@ -205,6 +212,7 @@ export class WasmJitRuntime {
   picRecompileCount = 0;
   hotRelinkCount = 0;
   deltaBatchLinkCount = 0;
+  staleRelinkCount = 0;
 
   /**
    * Constructs a WASM JIT runtime sharing `wasmMemory` and CPU state with `cpu`.
@@ -225,6 +233,7 @@ export class WasmJitRuntime {
     this.isSharedMemory =
       typeof SharedArrayBuffer !== 'undefined' && wasmMemory.buffer instanceof SharedArrayBuffer;
     this.useTailCalls = !runtimeOptions?.forceDisableTailCalls && detectWasmCapabilities().tailCall;
+    this.enableDirectCalls = this.useTailCalls && !runtimeOptions?.forceDisableDirectCalls;
     this.scratch = new Int32Array(views.buffer, WASM_SCRATCH_OFFSET, WASM_SCRATCH_INT32_LEN);
     this.planOptions = planOptions;
     this.mmioBus = runtimeOptions?.mmioBus ?? null;
@@ -261,6 +270,11 @@ export class WasmJitRuntime {
     return this.useTailCalls;
   }
 
+  /** Returns `true` when direct intra-module tail calls (`return_call`) are active. */
+  isDirectCallActive(): boolean {
+    return this.enableDirectCalls;
+  }
+
   /** Returns the conservative trailing cycle margin delegated to `HackInterpreter` in exact mode. */
   getExactSafetyMargin(): number {
     return this.exactSafetyMargin;
@@ -289,6 +303,7 @@ export class WasmJitRuntime {
     this.picRecompileCount = 0;
     this.hotRelinkCount = 0;
     this.deltaBatchLinkCount = 0;
+    this.staleRelinkCount = 0;
     this.analysis = analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
@@ -648,6 +663,10 @@ export class WasmJitRuntime {
         prevPicTargets: new Map<number, readonly number[]>(),
         hotItems: new Map<number, WasmRegionBatchItem>(),
         pendingHotPcs: new Set<number>(),
+        directLinkedPcs: new Set<number>(),
+        directTargetsDirty: false,
+        staleRelinkCount: 0,
+        staleGuardFallbackHits: 0,
         fullRelinkCount: 0,
         cyclesSinceLastHotChange: 0,
         lastLinkedCount: 0,
@@ -660,10 +679,15 @@ export class WasmJitRuntime {
     return cache;
   }
 
-  private instantiateBatch(cache: WasmProfileCache, items: readonly WasmRegionBatchItem[]): void {
+  private instantiateBatch(
+    cache: WasmProfileCache,
+    items: readonly WasmRegionBatchItem[],
+    allowDirectCalls = false,
+  ): void {
     const binary = emitWasmRegionBatch(items, {
       isSharedMemory: this.isSharedMemory,
       useTailCalls: this.useTailCalls,
+      enableDirectCalls: allowDirectCalls && this.enableDirectCalls,
     });
     const mod = new WebAssembly.Module(binary as BufferSource);
     const env: WebAssembly.ModuleImports = { mem: this.wasmMemory, tbl: cache.table };
@@ -762,6 +786,9 @@ export class WasmJitRuntime {
   }
 
   private recordHotItem(cache: WasmProfileCache, item: WasmRegionBatchItem): void {
+    if (cache.directLinkedPcs.has(item.entryPc)) {
+      cache.directTargetsDirty = true;
+    }
     cache.hotItems.set(item.entryPc, item);
     cache.pendingHotPcs.add(item.entryPc);
     cache.cyclesSinceLastHotChange = 0;
@@ -773,9 +800,20 @@ export class WasmJitRuntime {
       cache.pendingHotPcs.clear();
       return 0;
     }
+    const items = Array.from(cache.hotItems.values());
     const t0 = performance.now();
-    this.instantiateBatch(cache, Array.from(cache.hotItems.values()));
+    this.instantiateBatch(cache, items, true);
     this.totalCompileTimeMs += performance.now() - t0;
+    cache.directLinkedPcs.clear();
+    if (this.enableDirectCalls) {
+      for (const item of items) {
+        if (item.emitOptions?.profileIndirectExits !== true) {
+          cache.directLinkedPcs.add(item.entryPc);
+        }
+      }
+    }
+    cache.directTargetsDirty = false;
+    cache.staleGuardFallbackHits = 0;
     cache.lastLinkedCount = count;
     cache.fullRelinkCount++;
     cache.pendingHotPcs.clear();
@@ -796,8 +834,15 @@ export class WasmJitRuntime {
       return 0;
     }
     const t0 = performance.now();
-    this.instantiateBatch(cache, items);
+    this.instantiateBatch(cache, items, true);
     this.totalCompileTimeMs += performance.now() - t0;
+    if (this.enableDirectCalls) {
+      for (const item of items) {
+        if (item.emitOptions?.profileIndirectExits !== true) {
+          cache.directLinkedPcs.add(item.entryPc);
+        }
+      }
+    }
     cache.pendingHotPcs.clear();
     cache.cyclesSinceLastHotChange = 0;
     this.deltaBatchLinkCount++;
@@ -831,6 +876,20 @@ export class WasmJitRuntime {
         // Accumulating a major working-set shift; wait for quiet window or full burst instead of preempting with a delta batch.
         return;
       }
+    }
+
+    // Refresh direct intra-module callers once after a quiet window if a direct-linked callee recompiled.
+    if (
+      cache.directTargetsDirty &&
+      quiet &&
+      cache.staleRelinkCount < MAX_STALE_RELINKS &&
+      totalHot >= 2 &&
+      totalHot <= MAX_RELINK_REGIONS
+    ) {
+      cache.staleRelinkCount++;
+      this.staleRelinkCount++;
+      this.relinkCacheHotRegions(cache);
+      return;
     }
 
     // Tier 2: Non-destructive delta-batch consolidation once a primary module exists.
@@ -1010,6 +1069,20 @@ export class WasmJitRuntime {
     }
     const recompiles = cache.recompileCounts[entryPc] ?? 0;
     if (recompiles >= MAX_GUARD_RECOMPILES) {
+      if (
+        cache.directTargetsDirty &&
+        cache.directLinkedPcs.has(entryPc) &&
+        cache.staleRelinkCount < MAX_STALE_RELINKS &&
+        cache.hotItems.size >= 2 &&
+        cache.hotItems.size <= MAX_RELINK_REGIONS
+      ) {
+        cache.staleGuardFallbackHits++;
+        if (cache.staleGuardFallbackHits >= GUARD_RECOMPILE_THRESHOLD) {
+          cache.staleRelinkCount++;
+          this.staleRelinkCount++;
+          this.relinkCacheHotRegions(cache);
+        }
+      }
       return;
     }
     const prevSig = cache.guardSignatures.get(entryPc);
