@@ -91,7 +91,7 @@
 
 ## 4. Execution Control, Hardware Accuracy & Safety
 
-- **Live Engine Switching (`JS JIT` ↔ `Wasm JIT (Experimental)` ↔ `Reference Interpreter`):**
+- **Live Engine Switching (`Wasm JIT` Default ↔ `JS JIT` ↔ `Reference Interpreter`):**
   - Switch execution engine at any time in **Settings → Hardware & Safety** without reloading the ROM.
   - **Exact Status Feedback During Fallbacks:** Automatically falls back to cycle-accurate single-step execution while a keystroke paste script is queued or streaming (`isPasteActive`) or throttling below `100 kHz`, displaying `Interpreter (auto paste)` or `Interpreter (auto <0.1 MHz)` — and falls back from `Wasm JIT` to **`JS JIT (Wasm fallback)`** only when WebAssembly is unavailable (`Ignore`, `Warn`, `Stop`, and active I/O plugins all execute natively in WASM with 0% overhead when off) — so the mode indicator is honest about the active engine.
 - **Hardware-Exact Simultaneous Clock-Edge Order:**
@@ -144,10 +144,10 @@
   - Collapsible right-hand split pane with draggable & keyboard-accessible (`ArrowLeft`/`ArrowRight`) divider.
   - Reads compiled entry PCs lock-free via shared `jitLogEntries` in hot-first order (zero worker round-trip in SAB mode).
   - Filter by decimal PC, `0x` hex PC, or symbol label; filter by `All` / `Loops` / `Dynamic`; sort by `Hot first` / `PC asc` / `Size desc`; one-click **Jump to PC** and on-demand **Inspect PC** for any ROM address.
-  - **5 Syntax-Highlighted Stage Views** (`src/ui/syntaxHighlight.ts`): `ASM + JS` split view, `Generated JS`, `Raw SSA IR`, `Optimized SSA IR`, and `Structured Control IR`, with toggleable inline block/PC/label comments.
-  - Clickable **Exit Target chips** (`PC X (label)`) for navigating the compiled CFG, **Copy** to clipboard, single-region **Export .js**, and **Export All** multi-region JS bundle download.
+  - **7 Syntax-Highlighted Stage Views** (`src/ui/syntaxHighlight.ts`): `ASM + WAT` split view (default), `WASM (WAT)`, `ASM + JS`, `Generated JS`, `Raw SSA IR`, `Optimized SSA IR`, and `Structured Control IR`, with toggleable inline block/PC/label/memory comments and WASM binary byte size.
+  - Clickable **Exit Target chips** (`PC X (label)`) for navigating the compiled CFG, **Copy** to clipboard, single-region **Export .wat** / **Export .js** (matching the active backend view), and **Export All** linked multi-region bundle download (including direct intra-module `return_call` in `.wat` exports).
 - **Developer CLI & Verification Suite:**
-  - `npm run dump-jit`: Inspect ASM, Raw IR, Opt IR, Structured IR, and JS for any built-in or external `.asm`/`.hack` ROM from the terminal (`--pc`, `--stage`, `--comments`, `--mode`, `--hw-alu`, `--vram-count`, `--no-guards`, `--allow-high-bit-jump`, `--out`).
+  - `npm run dump-jit`: Inspect ASM, Raw IR, Opt IR, Structured IR, JS, and linked WebAssembly Text (`--stage=wat`) for any built-in or external `.asm`/`.hack` ROM from the terminal (`--pc`, `--stage`, `--comments`, `--mode`, `--hw-alu`, `--vram-count`, `--no-guards`, `--allow-high-bit-jump`, `--out`).
   - `npm run bench` / `npm run bench:isolated`: Headless active workload benchmark harness (20M-cycle Interpreter baseline vs. 200M-warmup / 200M-measured steady-state JS-JIT and WASM-JIT, with `--engine=all|js|wasm` filter) with live estimated `Host` (`~GHz`), `JS H/G`, and `Wasm H/G` (`~cyc`) efficiency columns, `WASM/JS` ratio, unique-PC / stall detection guards, and `--isolated` (`--target` / `--filter` / `--json`) per-ROM V8 process isolation.
   - Automated Vitest unit and 3-way differential verification suite confirming bit- and cycle-exact equivalence across **Reference Interpreter**, **JS-JIT**, and **WASM-JIT** (including pointer `Range`/`Disjoint` guards, `GuardEq`, `--no-guards`, high-bit jump checking, SPSC keystroke paste fallback/handoff, compile-time static fast-halt, 64-pattern Hardware ALU, warning-log parity, and randomized Hack fuzz programs), plus pacing, renderer, overlay, speed-control, plugin, and settings-store suites.
 

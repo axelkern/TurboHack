@@ -158,7 +158,7 @@ export class RuntimeHost {
     ctrl[CtrlIndex.DESIRED_RUN_STATE] = DesiredRunState.PAUSED;
     ctrl[CtrlIndex.TARGET_SPEED_HZ] = 0; // Unrestricted max speed by default
     ctrlF64[CtrlF64Index.TARGET_SPEED_HZ] = 0;
-    ctrl[CtrlIndex.EXECUTION_MODE] = ExecutionMode.JS_JIT;
+    ctrl[CtrlIndex.EXECUTION_MODE] = ExecutionMode.WASM_JIT;
     ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = IllegalAccessMode.IGNORE;
     ctrl[CtrlIndex.TELEMETRY_FLAGS] = TelemetryFlag.LIVE_SNAPSHOTS;
     ctrl[CtrlIndex.CPU_FEATURE_FLAGS] = CpuFeatureFlag.DETECT_HALT | CpuFeatureFlag.SMART_KBD_IDLE;

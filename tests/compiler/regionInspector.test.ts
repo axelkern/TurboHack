@@ -5,7 +5,12 @@
 
 import { describe, expect, it } from 'vitest';
 import { analyzeRom } from '../../src/compiler/analyzer/staticAnalyzer.js';
-import { exportRegionsBundleJs, inspectRegion } from '../../src/compiler/regionInspector.js';
+import {
+  exportRegionsBundleJs,
+  exportRegionsBundleWat,
+  inspectRegion,
+} from '../../src/compiler/regionInspector.js';
+import { detectWasmCapabilities } from '../../src/compiler/wasm/wasmEncoder.js';
 import { emitJsRegion } from '../../src/compiler/js/jsEmitter.js';
 import { compileRegion } from '../../src/compiler/pipeline.js';
 import { makeCompileProfile } from '../../src/compiler/profile.js';
@@ -151,5 +156,77 @@ describe('compiler inspect', () => {
     expect(info.jsSource).not.toContain('let a =');
     // Budget updated once directly on exit with no `const b` temporary when cold flushes are not needed:
     expect(info.jsSource).toContain('state[3] = (state[3] -');
+  });
+
+  it('populates WAT disassembly, byte size, and linked multi-region exportRegionsBundleWat()', () => {
+    const rom = assembleHackAsm(`
+      @R0
+      D=M
+      @TARGET
+      0;JMP
+      (TARGET)
+      @R1
+      M=D
+      (DONE)
+      @DONE
+      0;JMP
+    `);
+    const analysis = analyzeRom(rom.instructions, rom.instructions.length);
+    const info0 = inspectRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      0,
+      IGNORE_PROFILE,
+      { includeComments: true, labelByPc: rom.labelByPc },
+    );
+    expect(info0.wasmByteLength).toBeGreaterThan(0);
+    expect(info0.watSource).toContain('(module');
+    expect(info0.watSource).toContain('(func $region_pc_0');
+
+    const emptyWat = exportRegionsBundleWat('empty.asm', IGNORE_PROFILE, []);
+    expect(emptyWat).toContain(';; Regions: 0');
+    expect(emptyWat).not.toContain('(module');
+
+    const linkedRom = assembleHackAsm(`
+      @R0
+      D=M
+      @HELPER
+      0;JMP
+      (HELPER)
+      @R1
+      M=D
+      (LOOP)
+      @LOOP
+      0;JMP
+    `);
+    const linkedAnalysis = analyzeRom(linkedRom.instructions, linkedRom.instructions.length);
+    const entryA = inspectRegion(
+      linkedRom.instructions,
+      linkedRom.instructions.length,
+      linkedAnalysis,
+      0,
+      IGNORE_PROFILE,
+    );
+    const entryB = inspectRegion(
+      linkedRom.instructions,
+      linkedRom.instructions.length,
+      linkedAnalysis,
+      4,
+      IGNORE_PROFILE,
+    );
+    const bundleWat = exportRegionsBundleWat(
+      'linked.asm',
+      IGNORE_PROFILE,
+      [entryA, entryB, entryA],
+      { includeComments: true, labelByPc: linkedRom.labelByPc },
+    );
+    expect(bundleWat).toContain(';; Regions: 2');
+    expect(bundleWat).toContain('(module');
+    expect(bundleWat).toContain('(func $region_pc_0');
+    expect(bundleWat).toContain('(func $region_pc_4');
+    if (detectWasmCapabilities().tailCall) {
+      expect(bundleWat).toContain('return_call');
+    }
   });
 });

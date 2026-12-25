@@ -1,7 +1,8 @@
 /**
  * Purpose: Docked right-side JIT Code Inspector drawer controller managing resizable split width,
  * lock-free compiled region discovery, search/sort/filter, Jump-to-PC / Inspect-any-PC,
- * multi-stage views (ASM + JS, Raw/Opt IR, Structured), clickable exit links, and JS export.
+ * multi-stage views (ASM + WAT, WASM (WAT), ASM + JS, JS, Raw/Opt IR, Structured),
+ * clickable exit links, and `.wat`/`.js` export.
  * Public API: JitInspectorController.
  * Usage: const inspector = new JitInspectorController(host, onAnnounce); inspector.onRomLoaded(rom);
  */
@@ -13,6 +14,7 @@ import {
 } from '../compiler/analyzer/staticAnalyzer.js';
 import {
   exportRegionsBundleJs,
+  exportRegionsBundleWat,
   inspectRegion,
   type RegionInspection,
 } from '../compiler/regionInspector.js';
@@ -23,7 +25,7 @@ import type { HackRomImage } from '../platforms/hack/loader.js';
 import { requireElement } from './dom.js';
 import { renderHighlightedCode, type HighlightLanguage } from './syntaxHighlight.js';
 
-type InspectorViewMode = 'split' | 'js' | 'raw-ir' | 'opt-ir' | 'structured';
+type InspectorViewMode = 'split-wat' | 'wat' | 'split' | 'js' | 'raw-ir' | 'opt-ir' | 'structured';
 type SortMode = 'hot' | 'pc' | 'size';
 type FilterMode = 'all' | 'loops' | 'dynamic';
 
@@ -67,13 +69,14 @@ export class JitInspectorController {
   private readonly tabButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('[data-jit-view]'),
   );
+  private readonly exportBtn = requireElement('btn-jit-export') as HTMLButtonElement;
 
   private currentRom: HackRomImage | null = null;
   private analysis: RomStaticAnalysis | null = null;
   private visible = false;
   private currentPc = 0;
 
-  private viewMode: InspectorViewMode = 'split';
+  private viewMode: InspectorViewMode = 'split-wat';
   private compiledEntries: readonly number[] = [];
   private compiledOrderMap = new Map<number, number>();
   private activeProfile: CompileProfile = makeCompileProfile(
@@ -242,15 +245,47 @@ export class JitInspectorController {
       this.renderRegionList();
     });
 
-    for (const btn of this.tabButtons) {
+    const activateTab = (btn: HTMLButtonElement): void => {
+      const mode = btn.dataset.jitView as InspectorViewMode | undefined;
+      if (!mode) return;
+      this.viewMode = mode;
+      for (const b of this.tabButtons) {
+        b.setAttribute('aria-selected', String(b === btn));
+        b.tabIndex = b === btn ? 0 : -1;
+      }
+      this.renderCodePanes();
+    };
+
+    for (let i = 0; i < this.tabButtons.length; i++) {
+      const btn = this.tabButtons[i];
+      if (!btn) continue;
+      btn.tabIndex = btn.getAttribute('aria-selected') === 'true' ? 0 : -1;
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.jitView as InspectorViewMode | undefined;
-        if (mode) {
-          this.viewMode = mode;
-          for (const b of this.tabButtons) {
-            b.setAttribute('aria-selected', String(b === btn));
-          }
-          this.renderCodePanes();
+        activateTab(btn);
+      });
+      btn.addEventListener('keydown', (ev) => {
+        if (
+          ev.key !== 'ArrowLeft' &&
+          ev.key !== 'ArrowRight' &&
+          ev.key !== 'Home' &&
+          ev.key !== 'End'
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        const count = this.tabButtons.length;
+        const nextIdx =
+          ev.key === 'Home'
+            ? 0
+            : ev.key === 'End'
+              ? count - 1
+              : ev.key === 'ArrowRight'
+                ? (i + 1) % count
+                : (i - 1 + count) % count;
+        const target = this.tabButtons[nextIdx];
+        if (target) {
+          activateTab(target);
+          target.focus();
         }
       });
     }
@@ -498,7 +533,7 @@ export class JitInspectorController {
     const lblText = info.label ? ` (${info.label})` : '';
     const dynTag = info.isDynamicMidBlock ? ' • dynamic mid-block' : '';
     const loopTag = info.isLoop ? ' • loop' : '';
-    this.statsTextEl.textContent = `PC ${info.entryPc}${lblText} • ${info.blockCount} blk • ${info.instrCount} instr • IR ${info.rawOpCount}→${info.optimizedOpCount} ops${loopTag}${dynTag}`;
+    this.statsTextEl.textContent = `PC ${info.entryPc}${lblText} • ${info.blockCount} blk • ${info.instrCount} instr • IR ${info.rawOpCount}→${info.optimizedOpCount} ops • ${info.wasmByteLength} B wasm${loopTag}${dynTag}`;
 
     const frag = document.createDocumentFragment();
     if (info.exitTargets.length > 0) {
@@ -521,6 +556,10 @@ export class JitInspectorController {
     this.exitLinksEl.replaceChildren(frag);
   }
 
+  private isWatView(): boolean {
+    return this.viewMode === 'split-wat' || this.viewMode === 'wat';
+  }
+
   private getMainPaneData(): {
     readonly title: string;
     readonly code: string;
@@ -528,9 +567,14 @@ export class JitInspectorController {
   } {
     const info = this.currentInspection;
     if (!info) {
-      return { title: 'Generated JS', code: '', lang: 'js' };
+      return this.isWatView()
+        ? { title: 'WebAssembly (WAT)', code: '', lang: 'wat' }
+        : { title: 'Generated JS', code: '', lang: 'js' };
     }
     switch (this.viewMode) {
+      case 'split-wat':
+      case 'wat':
+        return { title: 'WebAssembly (WAT)', code: info.watSource, lang: 'wat' };
       case 'split':
       case 'js':
         return { title: 'Generated JS', code: info.jsSource, lang: 'js' };
@@ -544,9 +588,10 @@ export class JitInspectorController {
   }
 
   private renderCodePanes(): void {
-    const isSplit = this.viewMode === 'split';
+    const isSplit = this.viewMode === 'split' || this.viewMode === 'split-wat';
     this.codeAreaEl.classList.toggle('is-split', isSplit);
     this.paneAsmEl.hidden = !isSplit;
+    this.exportBtn.textContent = this.isWatView() ? 'Export .wat' : 'Export .js';
 
     const mainData = this.getMainPaneData();
     this.paneMainTitleEl.textContent = mainData.title;
@@ -603,15 +648,20 @@ export class JitInspectorController {
 
     if (inspections.length === 0) return;
 
-    const bundle = exportRegionsBundleJs(this.currentRom.name, this.activeProfile, inspections);
-    const blob = new Blob([bundle], { type: 'text/javascript;charset=utf-8' });
+    const isWat = this.isWatView();
+    const baseName = this.currentRom.name.replace(/\.[^.]+$/, '');
+    const ext = isWat ? 'wat' : 'js';
+    const bundle = isWat
+      ? exportRegionsBundleWat(this.currentRom.name, this.activeProfile, inspections, opts)
+      : exportRegionsBundleJs(this.currentRom.name, this.activeProfile, inspections);
+    const mime = isWat ? 'text/plain;charset=utf-8' : 'text/javascript;charset=utf-8';
+    const blob = new Blob([bundle], { type: mime });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    const baseName = this.currentRom.name.replace(/\.[^.]+$/, '');
     link.href = url;
     link.download = allRegions
-      ? `${baseName}.jit.all.js`
-      : `${baseName}.pc${inspections[0]?.entryPc ?? 0}.js`;
+      ? `${baseName}.jit.all.${ext}`
+      : `${baseName}.pc${inspections[0]?.entryPc ?? 0}.${ext}`;
     document.body.appendChild(link);
     link.click();
     link.remove();

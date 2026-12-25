@@ -43,6 +43,7 @@ class MemoryStorageMock implements StorageLike {
 
 describe('settingsStore', () => {
   it('performs zero writes when storage is empty and uses crisp Auto Integer defaults', () => {
+    expect(DEFAULT_PERSISTED_SETTINGS.executionMode).toBe(ExecutionMode.WASM_JIT);
     expect(DEFAULT_PERSISTED_SETTINGS.zoomMode).toBe('auto');
     expect(DEFAULT_PERSISTED_SETTINGS.uiTheme).toBe('dark');
     expect(DEFAULT_PERSISTED_SETTINGS.frequencyOverlay).toBe(false);
@@ -257,6 +258,16 @@ describe('settingsStore', () => {
       ),
     ).toBe(true);
     expect(loadPersistedSettings(store)?.executionMode).toBe(ExecutionMode.WASM_JIT);
+    expect(
+      savePersistedSettings(
+        {
+          ...DEFAULT_PERSISTED_SETTINGS,
+          executionMode: ExecutionMode.JS_JIT,
+        },
+        store,
+      ),
+    ).toBe(true);
+    expect(loadPersistedSettings(store)?.executionMode).toBe(ExecutionMode.JS_JIT);
     expect(loaded?.illegalAccessMode).toBe(IllegalAccessMode.WARN);
     expect(loaded?.haltDetection).toBe(false);
     expect(loaded?.countVramWrites).toBe(true);

@@ -31,12 +31,15 @@ describe('requireElement', () => {
     expect(() => requireElement('missing-el')).toThrow('Missing required DOM element: #missing-el');
   });
 
-  it('exposes Wasm JIT (value="2") in #opt-exec-mode while keeping JS JIT selected by default', () => {
+  it('defaults #opt-exec-mode to Wasm JIT (value="2") while keeping JS JIT selectable and defaults JIT Inspector to ASM + WAT', () => {
     const html = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
     const selectMatch = /<select id="opt-exec-mode"[\s\S]*?<\/select>/.exec(html);
     expect(selectMatch).not.toBeNull();
     const selectHtml = selectMatch?.[0] ?? '';
-    expect(selectHtml).toMatch(/<option value="1" selected>/);
-    expect(selectHtml).toContain('<option value="2">Wasm JIT (Experimental)</option>');
+    expect(selectHtml).toMatch(/<option value="2" selected>/);
+    expect(selectHtml).toContain('<option value="1">JS JIT (Recompiler)</option>');
+    expect(selectHtml).toContain('<option value="0">Reference Interpreter</option>');
+    expect(html).toContain('data-jit-view="split-wat"');
+    expect(html).toContain('data-jit-view="wat"');
   });
 });

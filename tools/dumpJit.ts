@@ -1,8 +1,9 @@
 /**
- * Purpose: CLI tool to inspect and dump TurboHack compiled JavaScript, disassembled Hack ASM,
- * raw/optimized SSA IR, and Structured Control IR for any built-in or file-based ROM.
+ * Purpose: CLI tool to inspect and dump TurboHack compiled WebAssembly (WAT), compiled JavaScript,
+ * disassembled Hack ASM, raw/optimized SSA IR, and Structured Control IR for any built-in or
+ * file-based ROM.
  * Public API: Executed via `npm run dump-jit -- <rom> [options]`.
- * Usage: `npm run dump-jit -- builtin:alu-bench --pc 2 --stage all --comments`
+ * Usage: `npm run dump-jit -- builtin:alu-bench --stage=wat --comments`
  */
 
 import fs from 'node:fs';
@@ -10,6 +11,7 @@ import path from 'node:path';
 import { analyzeRom } from '../src/compiler/analyzer/staticAnalyzer.js';
 import {
   exportRegionsBundleJs,
+  exportRegionsBundleWat,
   inspectRegion,
   type RegionInspection,
 } from '../src/compiler/regionInspector.js';
@@ -22,7 +24,7 @@ import { assembleHackAsm } from '../src/platforms/hack/assembler.js';
 import { parseHackBinary, type HackRomImage } from '../src/platforms/hack/loader.js';
 import { BUILTIN_DEMOS, getBuiltinDemo } from '../src/platforms/hack/samples/index.js';
 
-type DumpStage = 'asm' | 'raw-ir' | 'opt-ir' | 'structured' | 'js' | 'all';
+type DumpStage = 'asm' | 'raw-ir' | 'opt-ir' | 'structured' | 'js' | 'wat' | 'all';
 
 interface CliArgs {
   readonly romSpec: string;
@@ -45,8 +47,8 @@ Built-in demos: ${demoIds}
 
 Options:
   --pc <num>         Inspect single region starting at decimal or 0x hex PC
-  --stage <stage>    asm | raw-ir | opt-ir | structured | js | all (default: js)
-  --comments         Include inline block/PC/label comments in generated JS
+  --stage <stage>    asm | raw-ir | opt-ir | structured | js | wat | all (default: js)
+  --comments         Include inline block/PC/label/memory comments in JS & WAT
   --mode <mode>      ignore | warn | stop (default: ignore)
   --hw-alu           Enable 64-pattern hardware-compatible ALU profile
   --vram-count       Enable VRAM write telemetry instrumentation
@@ -68,15 +70,25 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let allowHighBitJump = false;
   let outFile: string | null = null;
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+  const normalizedArgv: string[] = [];
+  for (const raw of argv) {
+    const eqIdx = raw.startsWith('--') ? raw.indexOf('=') : -1;
+    if (eqIdx > 2) {
+      normalizedArgv.push(raw.slice(0, eqIdx), raw.slice(eqIdx + 1));
+    } else {
+      normalizedArgv.push(raw);
+    }
+  }
+
+  for (let i = 0; i < normalizedArgv.length; i++) {
+    const arg = normalizedArgv[i];
     if (!arg) continue;
     if (arg === '-h' || arg === '--help') {
       printUsage();
       process.exit(0);
     }
     if (arg === '--pc') {
-      const val = argv[++i];
+      const val = normalizedArgv[++i];
       if (!val) throw new Error('Missing value for --pc');
       const parsed =
         val.startsWith('0x') || val.startsWith('0X')
@@ -89,13 +101,14 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       continue;
     }
     if (arg === '--stage') {
-      const val = argv[++i];
+      const val = normalizedArgv[++i];
       if (
         val !== 'asm' &&
         val !== 'raw-ir' &&
         val !== 'opt-ir' &&
         val !== 'structured' &&
         val !== 'js' &&
+        val !== 'wat' &&
         val !== 'all'
       ) {
         throw new Error(`Invalid --stage "${val ?? ''}"`);
@@ -108,7 +121,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       continue;
     }
     if (arg === '--mode') {
-      const val = argv[++i];
+      const val = normalizedArgv[++i];
       if (val === 'ignore') illegalAccessMode = IllegalAccessMode.IGNORE;
       else if (val === 'warn') illegalAccessMode = IllegalAccessMode.WARN;
       else if (val === 'stop') illegalAccessMode = IllegalAccessMode.STOP;
@@ -132,7 +145,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       continue;
     }
     if (arg === '--out') {
-      const val = argv[++i];
+      const val = normalizedArgv[++i];
       if (!val) throw new Error('Missing path for --out');
       outFile = val;
       continue;
@@ -189,8 +202,10 @@ function loadTargetRom(spec: string): HackRomImage {
 
 function formatSingleInspection(item: RegionInspection, stage: DumpStage): string {
   const lbl = item.label ? ` (${item.label})` : '';
-  const header = `// === Region PC ${item.entryPc}${lbl} | blocks=${item.blockCount} instrs=${item.instrCount} ir=${item.rawOpCount}->${item.optimizedOpCount} loop=${item.isLoop} dynamic=${item.isDynamicMidBlock} ===`;
+  const summary = `=== Region PC ${item.entryPc}${lbl} | blocks=${item.blockCount} instrs=${item.instrCount} ir=${item.rawOpCount}->${item.optimizedOpCount} wasm=${item.wasmByteLength}B loop=${item.isLoop} dynamic=${item.isDynamicMidBlock} ===`;
+  if (stage === 'wat') return `;; ${summary}\n${item.watSource}`;
 
+  const header = `// ${summary}`;
   if (stage === 'asm') return `${header}\n${item.hackAsm}`;
   if (stage === 'raw-ir') return `${header}\n${item.rawIr}`;
   if (stage === 'opt-ir') return `${header}\n${item.optimizedIr}`;
@@ -214,6 +229,9 @@ function formatSingleInspection(item: RegionInspection, stage: DumpStage): strin
     '',
     '--- [5. Generated JavaScript] ---',
     item.jsSource,
+    '',
+    '--- [6. Generated WebAssembly (WAT)] ---',
+    item.watSource,
   ].join('\n');
 }
 
@@ -245,7 +263,12 @@ function main(): void {
   const output =
     args.stage === 'js' && args.pc === null
       ? exportRegionsBundleJs(rom.name, profile, inspections)
-      : inspections.map((item) => formatSingleInspection(item, args.stage)).join('\n\n');
+      : args.stage === 'wat' && args.pc === null
+        ? exportRegionsBundleWat(rom.name, profile, inspections, {
+            includeComments: args.comments,
+            labelByPc: rom.labelByPc,
+          })
+        : inspections.map((item) => formatSingleInspection(item, args.stage)).join('\n\n');
 
   if (args.outFile) {
     const outPath = path.resolve(process.cwd(), args.outFile);

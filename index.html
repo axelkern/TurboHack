@@ -340,7 +340,7 @@
                 </button>
                 <button id="btn-jit-refresh" type="button" class="btn btn-mini">Refresh</button>
                 <button id="btn-jit-copy" type="button" class="btn btn-mini">Copy</button>
-                <button id="btn-jit-export" type="button" class="btn btn-mini">Export .js</button>
+                <button id="btn-jit-export" type="button" class="btn btn-mini">Export .wat</button>
                 <button id="btn-jit-export-all" type="button" class="btn btn-mini">
                   Export All
                 </button>
@@ -400,8 +400,26 @@
                   type="button"
                   class="jit-tab"
                   role="tab"
-                  data-jit-view="split"
+                  data-jit-view="split-wat"
                   aria-selected="true"
+                >
+                  ASM + WAT
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="wat"
+                  aria-selected="false"
+                >
+                  WASM (WAT)
+                </button>
+                <button
+                  type="button"
+                  class="jit-tab"
+                  role="tab"
+                  data-jit-view="split"
+                  aria-selected="false"
                 >
                   ASM + JS
                 </button>
@@ -459,7 +477,7 @@
                 <pre class="jit-pre"><code id="jit-code-asm" class="jit-code"></code></pre>
               </div>
               <div id="jit-pane-main" class="jit-code-pane">
-                <div id="jit-pane-main-title" class="jit-pane-header">Generated JS</div>
+                <div id="jit-pane-main-title" class="jit-pane-header">WebAssembly (WAT)</div>
                 <pre class="jit-pre"><code id="jit-code-main" class="jit-code"></code></pre>
               </div>
             </div>
@@ -774,7 +792,7 @@
           </div>
           <span class="status-sep" aria-hidden="true"></span>
           <div class="status-group" aria-label="Runtime &amp; Diagnostics">
-            <span id="stat-mode" class="stat-pill">Interpreter</span>
+            <span id="stat-mode" class="stat-pill">Wasm JIT</span>
             <span
               id="isolation-badge"
               class="stat-badge"
@@ -916,8 +934,8 @@
           <label class="field-row" for="opt-exec-mode">
             <span>Execution Engine</span>
             <select id="opt-exec-mode" class="select-input">
-              <option value="1" selected>JS JIT (Recompiler)</option>
-              <option value="2">Wasm JIT (Experimental)</option>
+              <option value="2" selected>Wasm JIT (Recompiler — Default)</option>
+              <option value="1">JS JIT (Recompiler)</option>
               <option value="0">Reference Interpreter</option>
             </select>
           </label>

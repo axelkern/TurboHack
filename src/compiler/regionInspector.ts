@@ -2,7 +2,8 @@
  * Purpose: Zero-overhead pure compiler inspection and JS export utilities shared between the
  * docked Web UI Inspector and the CLI dump tool (`npm run dump-jit`).
  * Public API: ExitTargetInfo, InspectRegionOptions, RegionInspection, formatHackAsmForPlan(),
- * formatIrRegion(), formatStructuredRegion(), inspectRegion(), exportRegionsBundleJs().
+ * formatIrRegion(), formatStructuredRegion(), inspectRegion(), exportRegionsBundleJs(),
+ * exportRegionsBundleWat().
  * Usage: const info = inspectRegion(rom, len, analysis, entryPc, profile, { includeComments: true });
  */
 
@@ -14,6 +15,9 @@ import { emitJsRegion } from './js/jsEmitter.js';
 import { compileRegion } from './pipeline.js';
 import type { CompileProfile } from './profile.js';
 import type { StructuredNode, StructuredRegion } from './structurer/structuredIr.js';
+import { disassembleWasmToWat } from './wasm/wasmDisassembler.js';
+import { emitWasmRegionBatch, type WasmRegionBatchItem } from './wasm/wasmEmitter.js';
+import { detectWasmCapabilities } from './wasm/wasmEncoder.js';
 
 /** Direct exit target reachable from an inspected region. */
 export interface ExitTargetInfo {
@@ -25,6 +29,7 @@ export interface ExitTargetInfo {
 export interface InspectRegionOptions {
   readonly includeComments?: boolean;
   readonly labelByPc?: ReadonlyMap<number, string>;
+  readonly useTailCalls?: boolean;
 }
 
 /** Complete multi-stage compiler inspection payload for one compiled region. */
@@ -39,11 +44,14 @@ export interface RegionInspection {
   readonly optimizedOpCount: number;
   readonly coveredPcs: readonly number[];
   readonly exitTargets: readonly ExitTargetInfo[];
+  readonly structured: StructuredRegion;
   readonly hackAsm: string;
   readonly rawIr: string;
   readonly optimizedIr: string;
   readonly structuredIr: string;
   readonly jsSource: string;
+  readonly watSource: string;
+  readonly wasmByteLength: number;
 }
 
 function formatExitTarget(target: ExitTarget): string {
@@ -393,6 +401,16 @@ export function inspectRegion(
     labelByPc,
   });
 
+  const useTailCalls = options?.useTailCalls ?? detectWasmCapabilities().tailCall;
+  const wasmBytes = emitWasmRegionBatch([{ entryPc: pc, structured, profile }], {
+    isSharedMemory: profile.isShared,
+    useTailCalls,
+  });
+  const watSource = disassembleWasmToWat(wasmBytes, {
+    includeComments: options?.includeComments,
+    labelByPc,
+  });
+
   const instrCount = plan.blocks.reduce((sum, b) => sum + (b.endPc - b.startPc), 0);
   const isDynamicMidBlock = plan.blocks.some((b) => b.staticBlockId === null);
 
@@ -407,12 +425,23 @@ export function inspectRegion(
     optimizedOpCount,
     coveredPcs: structured.coveredPcs,
     exitTargets: collectDirectExitTargets(structured.body, labelByPc),
+    structured,
     hackAsm: formatHackAsmForPlan(rom, plan, labelByPc),
     rawIr,
     optimizedIr: optIrText,
     structuredIr,
     jsSource: emitted.source,
+    watSource,
+    wasmByteLength: wasmBytes.length,
   };
+}
+
+function profileModeName(profile: CompileProfile): string {
+  return profile.illegalAccessMode === IllegalAccessMode.STOP
+    ? 'STOP'
+    : profile.illegalAccessMode === IllegalAccessMode.WARN
+      ? 'WARN'
+      : 'IGNORE';
 }
 
 /**
@@ -423,12 +452,7 @@ export function exportRegionsBundleJs(
   profile: CompileProfile,
   inspections: readonly RegionInspection[],
 ): string {
-  const modeName =
-    profile.illegalAccessMode === IllegalAccessMode.STOP
-      ? 'STOP'
-      : profile.illegalAccessMode === IllegalAccessMode.WARN
-        ? 'WARN'
-        : 'IGNORE';
+  const modeName = profileModeName(profile);
   const lines: string[] = [
     `// TurboHack Generated JS Export — ROM: ${romName}`,
     `// Profile: illegalAccess=${modeName}, vramWrites=${profile.countVramWrites}, hardwareAlu=${profile.hardwareAlu}, shared=${profile.isShared}, guards=${profile.speculativeGuards}, allowHighBitJump=${profile.allowHighBitJump}`,
@@ -449,4 +473,52 @@ export function exportRegionsBundleJs(
   }
 
   return lines.join('\n');
+}
+
+/**
+ * Links one or more inspected regions into a single WebAssembly module (enabling direct
+ * intra-module `return_call` when tail calls are active) and disassembles it to `.wat`.
+ */
+export function exportRegionsBundleWat(
+  romName: string,
+  profile: CompileProfile,
+  inspections: readonly RegionInspection[],
+  options?: {
+    readonly includeComments?: boolean;
+    readonly labelByPc?: ReadonlyMap<number, string>;
+    readonly useTailCalls?: boolean;
+  },
+): string {
+  const modeName = profileModeName(profile);
+  const seen = new Set<number>();
+  const items: WasmRegionBatchItem[] = [];
+  for (const item of inspections) {
+    if (seen.has(item.entryPc)) continue;
+    seen.add(item.entryPc);
+    items.push({ entryPc: item.entryPc, structured: item.structured, profile });
+  }
+
+  const headerLines = [
+    `;; TurboHack Generated WAT Export — ROM: ${romName}`,
+    `;; Profile: illegalAccess=${modeName}, vramWrites=${profile.countVramWrites}, hardwareAlu=${profile.hardwareAlu}, shared=${profile.isShared}, guards=${profile.speculativeGuards}, allowHighBitJump=${profile.allowHighBitJump}, plugins=${profile.pluginsEnabled}`,
+    `;; Regions: ${items.length}`,
+  ];
+  if (items.length === 0) {
+    return `${headerLines.join('\n')}\n`;
+  }
+
+  const useTailCalls = options?.useTailCalls ?? detectWasmCapabilities().tailCall;
+  const bytes = emitWasmRegionBatch(items, {
+    isSharedMemory: profile.isShared,
+    useTailCalls,
+    enableDirectCalls: true,
+  });
+  headerLines.push(`;; Binary size: ${bytes.length} bytes`, '');
+  headerLines.push(
+    disassembleWasmToWat(bytes, {
+      includeComments: options?.includeComments,
+      labelByPc: options?.labelByPc,
+    }),
+  );
+  return headerLines.join('\n');
 }

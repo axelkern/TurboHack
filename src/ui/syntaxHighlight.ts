@@ -1,12 +1,13 @@
 /**
  * Purpose: Zero-dependency XSS-safe tokenizer and DOM renderer for syntax-highlighting
- * generated JavaScript, SSA/Structured IR, and disassembled Hack assembly using strictly textContent.
+ * generated JavaScript, WebAssembly Text (WAT), SSA/Structured IR, and disassembled Hack assembly
+ * using strictly textContent.
  * Public API: HighlightLanguage, TokenKind, CodeToken, tokenizeCode(), renderHighlightedCode().
- * Usage: renderHighlightedCode(codeEl, jsSource, 'js');
+ * Usage: renderHighlightedCode(codeEl, watSource, 'wat');
  */
 
 /** Supported languages for the JIT Code Inspector syntax highlighter. */
-export type HighlightLanguage = 'js' | 'asm' | 'ir';
+export type HighlightLanguage = 'js' | 'asm' | 'ir' | 'wat';
 
 /** Token categories mapped to CSS `.tok-<kind>` theme classes. */
 export type TokenKind = 'plain' | 'comment' | 'keyword' | 'number' | 'string' | 'label' | 'op';
@@ -89,6 +90,48 @@ const IR_KEYWORDS = new Set([
 
 const ASM_KEYWORDS = new Set(['JGT', 'JEQ', 'JGE', 'JLT', 'JNE', 'JLE', 'JMP']);
 
+const WAT_KEYWORDS = new Set([
+  'module',
+  'type',
+  'import',
+  'func',
+  'param',
+  'result',
+  'local',
+  'global',
+  'mut',
+  'memory',
+  'table',
+  'elem',
+  'export',
+  'shared',
+  'funcref',
+  'externref',
+  'i32',
+  'i64',
+  'f32',
+  'f64',
+  'block',
+  'loop',
+  'if',
+  'else',
+  'end',
+  'br',
+  'br_if',
+  'br_table',
+  'return',
+  'call',
+  'call_indirect',
+  'return_call',
+  'return_call_indirect',
+  'drop',
+  'select',
+  'unreachable',
+  'nop',
+  'offset',
+  'align',
+]);
+
 function isIdentStart(ch: string): boolean {
   return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$';
 }
@@ -106,7 +149,7 @@ function isHexDigit(ch: string): boolean {
 }
 
 /**
- * Losslessly tokenizes source text for `'js'`, `'asm'`, or `'ir'` into typed tokens.
+ * Losslessly tokenizes source text for `'js'`, `'asm'`, `'ir'`, or `'wat'` into typed tokens.
  */
 export function tokenizeCode(code: string, lang: HighlightLanguage): readonly CodeToken[] {
   const tokens: CodeToken[] = [];
@@ -126,12 +169,52 @@ export function tokenizeCode(code: string, lang: HighlightLanguage): readonly Co
     const ch = code[i] ?? '';
     const next = code[i + 1] ?? '';
 
-    // Line comments (`// ...`) across all languages.
-    if (ch === '/' && next === '/') {
+    // WAT line comments (`;; ...`) and block comments (`(; ... ;)`).
+    if (lang === 'wat' && ch === ';' && next === ';') {
       let end = code.indexOf('\n', i);
       if (end < 0) end = len;
       push('comment', code.slice(i, end));
       i = end;
+      continue;
+    }
+    if (lang === 'wat' && ch === '(' && next === ';') {
+      let j = i + 2;
+      let nest = 1;
+      while (j < len && nest > 0) {
+        if (code[j] === '(' && code[j + 1] === ';') {
+          nest++;
+          j += 2;
+        } else if (code[j] === ';' && code[j + 1] === ')') {
+          nest--;
+          j += 2;
+        } else {
+          j++;
+        }
+      }
+      push('comment', code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Line comments (`// ...`) across JS, ASM, and IR.
+    if (lang !== 'wat' && ch === '/' && next === '/') {
+      let end = code.indexOf('\n', i);
+      if (end < 0) end = len;
+      push('comment', code.slice(i, end));
+      i = end;
+      continue;
+    }
+
+    // Double-quoted strings in WAT.
+    if (lang === 'wat' && ch === '"') {
+      let j = i + 1;
+      while (j < len && code[j] !== '"' && code[j] !== '\n') {
+        if (code[j] === '\\' && j + 1 < len) j += 2;
+        else j++;
+      }
+      if (j < len && code[j] === '"') j++;
+      push('string', code.slice(i, j));
+      i = j;
       continue;
     }
 
@@ -144,6 +227,17 @@ export function tokenizeCode(code: string, lang: HighlightLanguage): readonly Co
       }
       if (j < len && code[j] === "'") j++;
       push('string', code.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    // Symbolic identifiers in WAT (`$pc`, `$region_pc_0`, `$env.onWarn`).
+    if (lang === 'wat' && ch === '$') {
+      let j = i + 1;
+      while (j < len && isIdentPart(code[j] ?? '')) {
+        j++;
+      }
+      push('label', code.slice(i, j));
       i = j;
       continue;
     }
@@ -199,7 +293,8 @@ export function tokenizeCode(code: string, lang: HighlightLanguage): readonly Co
           (c >= 'A' && c <= 'Z') ||
           (c >= '0' && c <= '9') ||
           c === '_' ||
-          c === '$'
+          c === '$' ||
+          (lang === 'wat' && c === '.')
         ) {
           j++;
         } else {
@@ -214,6 +309,14 @@ export function tokenizeCode(code: string, lang: HighlightLanguage): readonly Co
           continue;
         }
         push(JS_KEYWORDS.has(word) ? 'keyword' : 'plain', word);
+      } else if (lang === 'wat') {
+        const isWatOp =
+          WAT_KEYWORDS.has(word) ||
+          word.startsWith('i32.') ||
+          word.startsWith('i64.') ||
+          word.startsWith('local.') ||
+          word.startsWith('global.');
+        push(isWatOp ? 'keyword' : 'plain', word);
       } else if (lang === 'ir') {
         if (/^(B\d+|L\d+)$/.test(word)) {
           push('label', word);
@@ -228,7 +331,7 @@ export function tokenizeCode(code: string, lang: HighlightLanguage): readonly Co
     }
 
     // Operators & punctuation vs whitespace.
-    if ('=<>!&|+-~;?:'.includes(ch)) {
+    if (lang === 'wat' ? ch === '=' : '=<>!&|+-~;?:'.includes(ch)) {
       push('op', ch);
       i++;
       continue;

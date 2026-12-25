@@ -88,7 +88,7 @@ export interface PersistedSettings {
 
 /** Default factory settings matching initial HTML control values. */
 export const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
-  executionMode: ExecutionMode.JS_JIT,
+  executionMode: ExecutionMode.WASM_JIT,
   autoRun: true,
   illegalAccessMode: IllegalAccessMode.IGNORE,
   hardwareAlu: false,

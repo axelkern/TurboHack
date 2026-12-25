@@ -316,11 +316,12 @@ Hack ROM (Uint16[32768])
 - **Active Paste Isolation**: Normal compiled code assumes no paste is active (zero check on `KBD` reads); while a clipboard paste is queued or streaming (`isPasteActive(views) === true`), execution falls back cleanly to exact single-step `HackInterpreter.runChecked()` so normal runs pay zero paste-queue overhead.
 - **Unified `max` / `sync` Compilation**: Because pacing uses the counted in-place safepoint budget inside `serviceSafepoint()`, changing target MHz or toggling unrestricted `max` mode never requires recompiling blocks.
 - **Step 1 JS Emitter (`src/compiler/js/`)**: Emits monomorphic `| 0` integer JS functions via `new Function`, orchestrated by a JS dispatcher loop inside the CPU Worker.
-- **Step 2 WASM Emitter (`src/compiler/wasm/`)**:
-  - Zero-dependency internal binary WASM encoder (`wasmEncoder.ts`) emitting validated `.wasm` byte arrays directly in memory (`i32.load16_s`, `i32.store16`, `i32.extend16_s`, `br_table`, multi-value, function imports & direct `call`).
+- **Step 2 WASM Emitter (`src/compiler/wasm/`, Default Engine):**
+  - Zero-dependency internal binary WASM encoder (`wasmEncoder.ts`) emitting validated `.wasm` byte arrays directly in memory (`i32.load16_s`, `i32.store16`, `i32.extend16_s`, `br_table`, multi-value, function imports, direct `call`, and direct `return_call`).
+  - Zero-dependency binary-to-WAT disassembler (`wasmDisassembler.ts`) powering the JIT Code Inspector (`ASM + WAT`, `WASM (WAT)`, `.wat` export) and CLI `dump-jit --stage=wat` with optional memory-offset and symbol-label comments.
   - Direct `StructuredRegion` lowering (`wasmEmitter.ts`) into batched multi-region modules using a register-passing `(pc, a, d, budget) -> (tagPc, a, d, remBudget)` ABI and `WASM_SCRATCH_*` shared scratch counters (`0x51000..0x5102F`).
   - `WasmJitRuntime` (`wasmRuntime.ts`) owns a `WebAssembly.Table(32768)` with feature-detected `return_call_indirect` tail-call chaining (automatic `loop { call_indirect }` fallback), guard/PIC specialization, adaptive outer safepoints, paste fallback, and exact-cycle Interpreter tail handoff.
-  - Uses **two-tier hot-working-set consolidation** (bounded primary consolidation + non-destructive secondary delta batches) to eliminate cross-instance dispatch overhead without resetting already-TurboFan-hot primary code.
+  - Uses **two-tier hot-working-set consolidation** (bounded primary consolidation + non-destructive secondary delta batches) with two-pass **direct intra-module `return_call`** (excluding `PROFILING` targets and refreshing callers cleanly after guard recompilations) to eliminate cross-instance and indirect dispatch overhead without resetting already-TurboFan-hot primary code.
   - Full parity with JS-JIT across `Ignore`, `Warn` (deduplicated Warning Log via optional `env.onWarn` import), `Stop` (exact pre-fault `WasmExitTag.FAULT` with promoted-loop & VRAM flush), and active modular I/O plugins (optional `env.mmioRead`/`env.mmioWrite` imports) — keeping `Ignore` + plugins-off modules free of any imported functions (0% overhead). Falls back to `JS JIT (Wasm fallback)` only if WebAssembly is unavailable.
 
 ---
@@ -393,7 +394,7 @@ TurboHack/
 │   │   ├── ir/                   # SSA IR nodes, lifter, exact & guarded optimization passes
 │   │   ├── structurer/           # CFG -> Block/Loop/If/Br tree, static halts, scalar promotion
 │   │   ├── js/                   # JS emitter & dispatcher
-│   │   └── wasm/                 # Zero-dependency binary WASM encoder, emitter & runtime
+│   │   └── wasm/                 # Zero-dependency WASM encoder, emitter, disassembler & runtime
 │   ├── platforms/
 │   │   └── hack/                 # Hack ISA, ALU, Assembler, Ref Interpreter, KBD, built-in demos
 │   └── ui/                       # Vanilla TS DOM views, HUDs, Stats drawer, JIT Code Inspector
@@ -433,11 +434,10 @@ TurboHack/
 
 ## 9. Roadmap
 
-TurboHack's core platform is shipped (`v0.4.x`): multi-threaded `SharedArrayBuffer` runtime with `postMessage` fallback, WebGL2 anti-moiré display and CRT presets, complete keyboard/paste suite, modular optional I/O plugins (`rtc`, `rng`), Statistics drawer and JIT Code Inspector, the optimizing SSA compiler with JS-JIT, and the zero-dependency WASM-JIT backend (unified pure demand-driven compilation, two-tier hot-module consolidation, and full `Ignore`/`Warn`/`Stop` + I/O plugin parity).
+TurboHack's core platform and **M4 WASM Recompiler** are complete (`v0.4.6`): multi-threaded `SharedArrayBuffer` runtime with `postMessage` fallback, WebGL2 anti-moiré display and CRT presets, complete keyboard/paste suite, modular optional I/O plugins (`rtc`, `rng`), Statistics drawer and JIT Code Inspector (with live `.wat` disassembly & export), the optimizing SSA compiler with JS-JIT, and the default zero-dependency WASM-JIT backend (unified pure demand-driven compilation, two-tier hot-module consolidation, direct intra-module `return_call`, and full `Ignore`/`Warn`/`Stop` + I/O plugin parity).
 
 Planned next steps:
 
-- **WASM-JIT Stage 2 (Remaining):** Direct intra-module `return_call` optimization, WAT disassembly view in the JIT Code Inspector (`ASM + WAT` / `WASM (WAT)` + CLI `dump-jit --stage=wat`), and graduating `Wasm JIT` to default engine.
 - **Further SSA & Loop Optimizations:** Branchless if-conversion (`select`/`cmov`) in hot loops, branch-bias profiling and hot-trace splitting, and intra-region interval/induction analysis.
 - **Hybrid Zero-Overhead Debugger:** PC breakpoints (redirecting only the enclosing block to the Interpreter), exact cycle targets (`Run for/until cycle X`), live `A`/`D`/`PC`/`RAM` editing while paused, and symbolic `.asm` disassembly view.
 - **Two-Tier Profiler:** Full Interpreter Call-Tree, memory/heap/fragmentation, and KBD latency profiler with CSV heatmap export, plus low-overhead JIT PC-sampling at safepoints.

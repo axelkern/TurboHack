@@ -11,10 +11,10 @@ High-performance recompiling [Nand2Tetris](https://www.nand2tetris.org/) Hack em
 
 ## Highlights
 
-- **Dual-Backend SSA Recompiler (JS-JIT + WASM-JIT) & Reference Interpreter:** Pure demand-driven compilation with live runtime specialization, two-tier WASM hot-module consolidation, layout-agnostic pointer guards, structured control flow, and loop scalar promotion — verified bit- and cycle-exact across `Ignore`, `Warn`, and `Stop` safety profiles.
+- **Dual-Backend SSA Recompiler (WASM-JIT Default + JS-JIT) & Reference Interpreter:** Pure demand-driven compilation with live runtime specialization, two-tier WASM hot-module consolidation, direct intra-module `return_call` chaining, layout-agnostic pointer guards, structured control flow, and loop scalar promotion — verified bit- and cycle-exact across `Ignore`, `Warn`, and `Stop` safety profiles.
 - **Multi-Threaded `SharedArrayBuffer` Runtime:** Dedicated CPU and Display Web Workers over a zero-copy 448 KiB `WebAssembly.Memory` (`Atomics` + Seqlock telemetry), with automatic `postMessage` fallback when cross-origin isolation is unavailable.
 - **WebGL2 Display & Scaling:** Pixel-accurate integer zoom (`Ignore OS display scaling`), `Fit Viewport (2:1)`, `Stretch (Fill)`, Nearest/Bilinear/Bicubic filters, CRT phosphor presets, linear-light sRGB tone controls, fullscreen (`Alt+Enter`), and canvas-composited frequency overlay (`Alt+Shift+F`).
-- **Inspection & Diagnostics:** Draggable CPU State and Detailed Status HUDs, resizable Statistics drawer (`Last 1s`, `5s Trim`, `Since Change`, `Since Reset`, `ROM`, `Manual`, Host Clock probe, and 60 s charts), and a syntax-highlighted JIT Code Inspector drawer.
+- **Inspection & Diagnostics:** Draggable CPU State and Detailed Status HUDs, resizable Statistics drawer (`Last 1s`, `5s Trim`, `Since Change`, `Since Reset`, `ROM`, `Manual`, Host Clock probe, and 60 s charts), and a syntax-highlighted JIT Code Inspector drawer with live WebAssembly Text (`.wat`) disassembly and export.
 - **Modular I/O Plugins (Optional, 0% Overhead When Off):** Declarative MMIO peripheral framework in `24577..32767` with built-in **Real-Time Clock (`rtc`)** and **Random Generator (`rng`)** plus an interactive demo ROM.
 
 ## Local Development

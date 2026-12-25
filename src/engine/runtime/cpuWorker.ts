@@ -1227,7 +1227,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
       if (msg.isShared) {
         runSabLoop();
       } else {
-        emitFallbackState(performance.now(), ExecutionMode.INTERPRETER);
+        emitFallbackState(performance.now(), lastEffectiveExecutionMode);
       }
       break;
     }
