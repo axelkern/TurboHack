@@ -46,6 +46,7 @@ import {
 } from './ir/guardedPointerSsa.js';
 import type { CompileProfile } from './profile.js';
 import { lowerBranchlessSelects } from './structurer/branchlessSelect.js';
+import { optimizeIntervals } from './structurer/intervalAnalysis.js';
 import { promoteLoopScalars } from './structurer/loopScalarPromotion.js';
 import { markStaticHalts } from './structurer/staticHalt.js';
 import type { StructuredRegion } from './structurer/structuredIr.js';
@@ -1424,7 +1425,10 @@ export function compileRegion(
     ...(baseline.rawIr ? { rawIr: baseline.rawIr } : {}),
     structured: elideDemandWraps(
       lowerBranchlessSelects(
-        promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
+        optimizeIntervals(
+          promoteLoopScalars(markStaticHalts(structured, rom, romLength, profile), profile),
+          profile,
+        ),
         { scope: planOptions.branchlessSelectScope ?? 'all' },
       ),
       profile,
