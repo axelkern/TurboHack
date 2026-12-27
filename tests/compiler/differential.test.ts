@@ -564,9 +564,9 @@ describe('JS-JIT differential verification', () => {
   });
 
   it('computes EXACT_SAFETY_MARGIN dynamically from custom RegionPlanOptions without overshooting exactBudget', () => {
-    expect(computeExactSafetyMargin()).toBe(300);
-    expect(computeExactSafetyMargin({ maxAcyclicInstrs: 128 })).toBe(300);
-    expect(computeExactSafetyMargin({ maxAcyclicInstrs: 600 })).toBe(644);
+    expect(computeExactSafetyMargin()).toBe(360);
+    expect(computeExactSafetyMargin({ maxAcyclicInstrs: 128 })).toBe(360);
+    expect(computeExactSafetyMargin({ maxAcyclicInstrs: 600 })).toBe(704);
 
     // 400-instruction straight-line acyclic chain (200 `@R0; M=M+1` pairs) followed by HALT.
     const lines: string[] = [];
@@ -587,7 +587,7 @@ describe('JS-JIT differential verification', () => {
       const cpu = new HackInterpreter(refViews);
       const jitCpu = new HackInterpreter(jitViews);
       const jit = new JsJitRuntime(jitViews, jitCpu, { maxAcyclicInstrs: 600 });
-      expect(jit.getExactSafetyMargin()).toBe(644);
+      expect(jit.getExactSafetyMargin()).toBe(704);
 
       cpu.loadRom(rom.instructions);
       jitCpu.loadRom(rom.instructions);

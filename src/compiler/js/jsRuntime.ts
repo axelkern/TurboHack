@@ -16,6 +16,7 @@ import {
 } from '../../engine/runtime/pacing.js';
 import { recordWarningEvent } from '../../engine/memory/warningLog.js';
 import {
+  BRANCH_PROFILE_INT32_LEN,
   CpuFeatureFlag,
   CtrlIndex,
   ErrorCode,
@@ -39,18 +40,25 @@ import {
   type RegionPlanOptions,
   type RomStaticAnalysis,
 } from '../analyzer/staticAnalyzer.js';
+import { LocalSlot } from '../ir/ssaIr.js';
 import { compileRegion } from '../pipeline.js';
 import { compileProfileKey, makeCompileProfile, type CompileProfile } from '../profile.js';
 import {
+  analyzeHotProfileCounters,
+  collectHotProfileIfTargets,
   computeExactSafetyMargin,
   countPlanInstrs,
+  countStructuredOps,
   EXACT_SAFETY_MARGIN,
   formatRangeGuardSignature,
   GUARD_RECOMPILE_THRESHOLD,
   hasProfileableIndirectExit,
   hasSwitchPcNode,
+  HotProfileState,
   INDIRECT_PROFILE_SAMPLES,
   IndirectState,
+  isColdBranchSplitWorthwhile,
+  MAX_ENTRY_D_PROFILE_PREDS,
   MAX_GUARD_MISS_BACKOFF,
   MAX_GUARD_RECOMPILES,
   MAX_PIC_TARGETS,
@@ -59,8 +67,13 @@ import {
   MAX_PROFILE_CANDIDATE_PREDS,
   PIC_MIN_TARGET_HITS,
   PIC_MIN_TOTAL_HITS,
+  ProfileSlotAllocator,
+  type BranchIfArmSpec,
+  type HotProfileAllocation,
+  type HotProfileEmitConfig,
   type IndirectProfileBucket,
 } from '../runtimeUtils.js';
+import type { StructuredNode } from '../structurer/structuredIr.js';
 import {
   BlockExitCode,
   emitJsRegion,
@@ -88,6 +101,13 @@ interface ProfileCache {
   readonly indirectProfiles: Map<number, IndirectProfileBucket>;
   readonly guardMissTargets: Map<number, Map<number, number>>;
   readonly prevPicTargets: Map<number, readonly number[]>;
+  readonly hotProfileState: Uint8Array;
+  readonly hotProfileAllocs: Map<number, HotProfileAllocation>;
+  readonly coldBranchPcs: Map<number, readonly number[]>;
+  readonly profiledEntryD: Map<number, number>;
+  readonly profileSlots: ProfileSlotAllocator;
+  readonly branchProfileCounters: Int32Array;
+  hotProfilesFlushed: boolean;
   compiledWords: number;
   compiledRegions: number;
   bgQueueCursor: number;
@@ -105,6 +125,8 @@ export class JsJitRuntime {
 
   private readonly planOptions?: Partial<RegionPlanOptions>;
   private readonly exactSafetyMargin: number;
+  private readonly enableBranchProfile: boolean;
+  private readonly enableEntryDProfile: boolean;
   private safepointPollCycles = DEFAULT_SAFEPOINT_POLL_CYCLES;
   private analysis: RomStaticAnalysis | null = null;
   private mmioBus: MmioBus | null = null;
@@ -114,6 +136,8 @@ export class JsJitRuntime {
   totalCompileTimeMs = 0;
   guardRecompileCount = 0;
   picRecompileCount = 0;
+  branchProfileRecompileCount = 0;
+  entryDProfileRecompileCount = 0;
 
   /**
    * Constructs a JS JIT runtime sharing memory and state with `cpu`.
@@ -123,11 +147,17 @@ export class JsJitRuntime {
     cpu: HackInterpreter,
     planOptions?: Partial<RegionPlanOptions>,
     mmioBus?: MmioBus | null,
+    profileOptions?: {
+      readonly enableBranchProfile?: boolean;
+      readonly enableEntryDProfile?: boolean;
+    },
   ) {
     this.views = views;
     this.cpu = cpu;
     this.planOptions = { branchlessSelectScope: 'none', ...planOptions };
     this.mmioBus = mmioBus ?? null;
+    this.enableBranchProfile = profileOptions?.enableBranchProfile === true;
+    this.enableEntryDProfile = profileOptions?.enableEntryDProfile === true;
     this.exactSafetyMargin = computeExactSafetyMargin(planOptions);
   }
 
@@ -184,6 +214,8 @@ export class JsJitRuntime {
     this.totalCompileTimeMs = 0;
     this.guardRecompileCount = 0;
     this.picRecompileCount = 0;
+    this.branchProfileRecompileCount = 0;
+    this.entryDProfileRecompileCount = 0;
     this.analysis = analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
@@ -411,6 +443,12 @@ export class JsJitRuntime {
         pendingCycles += chunkRan;
         remainingTotal -= chunkRan;
         sliceBudget = leftover;
+        if (
+          !cache.hotProfilesFlushed &&
+          this.jitCyclesExecuted + BigInt(pendingCycles) >= 2_000_000n
+        ) {
+          this.flushActiveHotProfiles(cache);
+        }
         if (remainingTotal <= 0) {
           break;
         }
@@ -463,7 +501,9 @@ export class JsJitRuntime {
   }
 
   private handleRuntimeExit(cache: ProfileCache, pc: number, exitCode: number): void {
-    if (exitCode === BlockExitCode.INDIRECT_PROFILE) {
+    if (exitCode === BlockExitCode.BRANCH_PROFILE) {
+      this.finishHotProfile(cache, pc);
+    } else if (exitCode === BlockExitCode.INDIRECT_PROFILE) {
       this.recordIndirectSample(cache, pc, (this.state[StateIndex.PC] ?? 0) & 0x7fff);
     } else if (exitCode === BlockExitCode.GUARD_FALLBACK) {
       this.handleGuardFallback(cache, pc, (this.state[StateIndex.BUDGET] ?? 0) <= 0);
@@ -498,6 +538,13 @@ export class JsJitRuntime {
         indirectProfiles: new Map<number, IndirectProfileBucket>(),
         guardMissTargets: new Map<number, Map<number, number>>(),
         prevPicTargets: new Map<number, readonly number[]>(),
+        hotProfileState: new Uint8Array(MAX_ROM_WORDS),
+        hotProfileAllocs: new Map<number, HotProfileAllocation>(),
+        coldBranchPcs: new Map<number, readonly number[]>(),
+        profiledEntryD: new Map<number, number>(),
+        profileSlots: new ProfileSlotAllocator(BRANCH_PROFILE_INT32_LEN),
+        branchProfileCounters: new Int32Array(BRANCH_PROFILE_INT32_LEN),
+        hotProfilesFlushed: false,
         compiledWords: 0,
         compiledRegions: 0,
         bgQueueCursor: 0,
@@ -572,11 +619,8 @@ export class JsJitRuntime {
     }
     const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
     const t0 = performance.now();
-    const { structured, guards, emitted, profilingIndirect } = this.compileWithSafetyFallback(
-      analysis,
-      entryPc,
-      cache.profile,
-      {
+    const { structured, guards, emitted, profilingIndirect, hotProfileAlloc } =
+      this.compileWithSafetyFallback(cache, analysis, entryPc, cache.profile, {
         liveRam,
         ...(liveA !== undefined ? { liveA } : {}),
         ...(liveD !== undefined ? { liveD } : {}),
@@ -585,8 +629,14 @@ export class JsJitRuntime {
         allowIndirectProfile:
           cache.profile.speculativeGuards &&
           (cache.indirectState[entryPc] ?? IndirectState.IDLE) === IndirectState.IDLE,
-      },
-    );
+        allowHotProfile:
+          !cache.hotProfilesFlushed &&
+          this.jitCyclesExecuted < 2_000_000n &&
+          cache.profile.speculativeGuards &&
+          (cache.hotProfileState[entryPc] ?? HotProfileState.IDLE) === HotProfileState.IDLE,
+        excludedPcs: cache.coldBranchPcs.get(entryPc),
+        profiledEntryD: cache.profiledEntryD.get(entryPc),
+      });
     this.totalCompileTimeMs += performance.now() - t0;
 
     cache.blocks[entryPc] = emitted.fn;
@@ -598,6 +648,10 @@ export class JsJitRuntime {
     }
     if (profilingIndirect) {
       cache.indirectState[entryPc] = IndirectState.PROFILING;
+    }
+    if (hotProfileAlloc) {
+      cache.hotProfileState[entryPc] = HotProfileState.PROFILING;
+      cache.hotProfileAllocs.set(entryPc, hotProfileAlloc);
     }
     for (const pc of structured.coveredPcs) {
       if (cache.compiledMask[pc] === 0) {
@@ -694,6 +748,143 @@ export class JsJitRuntime {
     }
   }
 
+  private releaseHotProfileSlot(cache: ProfileCache, entryPc: number): void {
+    const alloc = cache.hotProfileAllocs.get(entryPc);
+    if (!alloc) return;
+    cache.hotProfileAllocs.delete(entryPc);
+    cache.profileSlots.free(alloc.baseSlot, alloc.slotCount);
+  }
+
+  private reemitStrippedHotProfile(
+    cache: ProfileCache,
+    pc: number,
+    alloc: HotProfileAllocation,
+  ): void {
+    const analysis = this.analysis;
+    if (!analysis || !alloc.origStructured) return;
+    const isWarnMode = cache.profile.illegalAccessMode === IllegalAccessMode.WARN;
+    const pluginsEnabled = cache.profile.pluginsEnabled;
+    const reportGuardFallback = alloc.origReportGuardFallback !== false;
+    const emitOpts: JsEmitOptions | undefined =
+      !reportGuardFallback || isWarnMode || pluginsEnabled
+        ? {
+            ...(!reportGuardFallback ? { reportGuardFallback: false } : {}),
+            ...(isWarnMode
+              ? {
+                  onWarn: (code: number, warnPc: number, addr: number) => {
+                    recordWarningEvent(this.views, code as ErrorCodeValue, warnPc, addr);
+                  },
+                }
+              : {}),
+            ...(pluginsEnabled
+              ? {
+                  mmioRead: (addr: number) =>
+                    this.mmioBus ? this.mmioBus.readFast(addr) : MMIO_UNMAPPED,
+                  mmioWrite: (addr: number, val: number) =>
+                    this.mmioBus ? this.mmioBus.writeFast(addr, val) : MmioWriteResult.UNMAPPED,
+                }
+              : {}),
+          }
+        : undefined;
+    const t0 = performance.now();
+    const emitted = emitJsRegion(alloc.origStructured, analysis, cache.profile, emitOpts);
+    this.totalCompileTimeMs += performance.now() - t0;
+    cache.blocks[pc] = emitted.fn;
+  }
+
+  private flushActiveHotProfiles(cache: ProfileCache): void {
+    cache.hotProfilesFlushed = true;
+    if (cache.hotProfileAllocs.size === 0) return;
+    for (const pc of Array.from(cache.hotProfileAllocs.keys())) {
+      const alloc = cache.hotProfileAllocs.get(pc);
+      this.releaseHotProfileSlot(cache, pc);
+      cache.hotProfileState[pc] = HotProfileState.DONE;
+      if (alloc) {
+        this.reemitStrippedHotProfile(cache, pc, alloc);
+      }
+    }
+  }
+
+  private finishHotProfile(cache: ProfileCache, entryPc: number): void {
+    const pc = entryPc & 0x7fff;
+    const alloc = cache.hotProfileAllocs.get(pc);
+    cache.hotProfileState[pc] = HotProfileState.DONE;
+    if (!alloc) {
+      return;
+    }
+
+    const { coldBranchPcs, profiledEntryD } = analyzeHotProfileCounters(
+      cache.branchProfileCounters,
+      alloc,
+    );
+    this.releaseHotProfileSlot(cache, pc);
+
+    const disabledMask = cache.disabledRegEqMask[pc] ?? 0;
+    const tryEntryD = profiledEntryD !== null && (disabledMask & 2) === 0;
+    if (coldBranchPcs.length === 0 && !tryEntryD) {
+      this.reemitStrippedHotProfile(cache, pc, alloc);
+      return;
+    }
+
+    const liveA = this.state[StateIndex.A] ?? 0;
+    const liveD = this.state[StateIndex.D] ?? 0;
+    const effectiveEntryD = tryEntryD ? profiledEntryD : cache.profiledEntryD.get(pc);
+    let res = this.reinstallRegion(cache, pc, {
+      liveRam: this.views.ram,
+      liveA,
+      liveD,
+      allowIndirectProfile: false,
+      allowHotProfile: false,
+      excludedPcs: coldBranchPcs.length > 0 ? coldBranchPcs : cache.coldBranchPcs.get(pc),
+      profiledEntryD: effectiveEntryD,
+    });
+
+    let appliedCold = false;
+    if (coldBranchPcs.length > 0 && res) {
+      const splitOps = countStructuredOps(res.structured.body);
+      const worthwhile = isColdBranchSplitWorthwhile(
+        alloc.origOps,
+        alloc.origGuards,
+        alloc.origHasLoop,
+        splitOps,
+        res.guards.length,
+        res.structured.hasLoop,
+      );
+      if (worthwhile) {
+        cache.coldBranchPcs.set(pc, coldBranchPcs);
+        this.branchProfileRecompileCount++;
+        appliedCold = true;
+      } else {
+        cache.coldBranchPcs.delete(pc);
+        if (tryEntryD) {
+          res = this.reinstallRegion(cache, pc, {
+            liveRam: this.views.ram,
+            liveA,
+            liveD,
+            allowIndirectProfile: false,
+            allowHotProfile: false,
+            profiledEntryD: effectiveEntryD,
+          });
+        }
+      }
+    }
+
+    let appliedD = false;
+    if (tryEntryD) {
+      appliedD = res?.guards.some((g) => g.kind === 'RegEq' && g.slot === LocalSlot.D) === true;
+      if (appliedD) {
+        cache.profiledEntryD.set(pc, profiledEntryD);
+        this.entryDProfileRecompileCount++;
+      } else {
+        cache.profiledEntryD.delete(pc);
+      }
+    }
+
+    if (!appliedCold && !appliedD) {
+      this.reemitStrippedHotProfile(cache, pc, alloc);
+    }
+  }
+
   private reinstallRegion(
     cache: ProfileCache,
     entryPc: number,
@@ -706,6 +897,9 @@ export class JsJitRuntime {
       readonly allowRegEqD?: boolean;
       readonly observedIndirectTargets?: readonly number[];
       readonly allowIndirectProfile: boolean;
+      readonly allowHotProfile?: boolean;
+      readonly excludedPcs?: readonly number[];
+      readonly profiledEntryD?: number;
       readonly skipStaticGuardEq?: boolean;
       readonly reportGuardFallback?: boolean;
     },
@@ -715,14 +909,21 @@ export class JsJitRuntime {
   } | null {
     const analysis = this.analysis;
     if (!analysis) return null;
+    this.releaseHotProfileSlot(cache, entryPc);
     const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
     const effectiveOpts = {
       ...options,
       ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
       ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+      excludedPcs: options.excludedPcs ?? cache.coldBranchPcs.get(entryPc),
+      profiledEntryD:
+        (disabledMask & 2) === 0
+          ? (options.profiledEntryD ?? cache.profiledEntryD.get(entryPc))
+          : undefined,
     };
     const t0 = performance.now();
     const { structured, guards, emitted } = this.compileWithSafetyFallback(
+      cache,
       analysis,
       entryPc,
       cache.profile,
@@ -795,18 +996,25 @@ export class JsJitRuntime {
     }
     if (hitRegD) {
       cache.disabledRegEqMask[entryPc] = (cache.disabledRegEqMask[entryPc] ?? 0) | 2;
+      cache.profiledEntryD.delete(entryPc);
     }
     const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+    const coldPcs = cache.coldBranchPcs.get(entryPc);
+    const profD = (disabledMask & 2) === 0 ? cache.profiledEntryD.get(entryPc) : undefined;
     let rangeRecompiled: ReturnType<JsJitRuntime['compileWithSafetyFallback']> | null = null;
     if (prevSig) {
+      this.releaseHotProfileSlot(cache, entryPc);
       const isFinalAttempt = recompiles + 1 >= MAX_GUARD_RECOMPILES;
       const t0 = performance.now();
-      rangeRecompiled = this.compileWithSafetyFallback(analysis, entryPc, cache.profile, {
+      rangeRecompiled = this.compileWithSafetyFallback(cache, analysis, entryPc, cache.profile, {
         liveRam: this.views.ram,
         ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
         ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
         observedIndirectTargets: cache.prevPicTargets.get(entryPc),
+        excludedPcs: coldPcs,
+        profiledEntryD: profD,
         allowIndirectProfile: false,
+        allowHotProfile: false,
         reportGuardFallback: !isFinalAttempt,
       });
       this.totalCompileTimeMs += performance.now() - t0;
@@ -879,9 +1087,12 @@ export class JsJitRuntime {
         cache.prevPicTargets.delete(entryPc);
         return;
       }
-      const res = this.compileWithSafetyFallback(analysis, entryPc, cache.profile, {
+      const res = this.compileWithSafetyFallback(cache, analysis, entryPc, cache.profile, {
         liveRam: this.views.ram,
         allowIndirectProfile: true,
+        allowHotProfile: false,
+        excludedPcs: coldPcs,
+        profiledEntryD: profD,
         skipStaticGuardEq: true,
       });
       cache.blocks[entryPc] = res.emitted.fn;
@@ -913,6 +1124,7 @@ export class JsJitRuntime {
   }
 
   private compileWithSafetyFallback(
+    cache: ProfileCache,
     analysis: RomStaticAnalysis,
     entryPc: number,
     profile: CompileProfile,
@@ -925,6 +1137,9 @@ export class JsJitRuntime {
       readonly allowRegEqD?: boolean;
       readonly observedIndirectTargets?: readonly number[];
       readonly allowIndirectProfile?: boolean;
+      readonly allowHotProfile?: boolean;
+      readonly excludedPcs?: readonly number[];
+      readonly profiledEntryD?: number;
       readonly skipStaticGuardEq?: boolean;
       readonly reportGuardFallback?: boolean;
     },
@@ -933,18 +1148,21 @@ export class JsJitRuntime {
     readonly guards: ReturnType<typeof compileRegion>['guards'];
     readonly emitted: ReturnType<typeof emitJsRegion>;
     readonly profilingIndirect: boolean;
+    readonly hotProfileAlloc?: HotProfileAllocation;
   } {
     const compileOnce = (
       activeProfile: CompileProfile,
       planOptions?: Partial<RegionPlanOptions>,
       allowProfile = false,
+      allowHotProf = false,
     ): {
       readonly structured: ReturnType<typeof compileRegion>['structured'];
       readonly guards: ReturnType<typeof compileRegion>['guards'];
       readonly emitted: ReturnType<typeof emitJsRegion>;
       readonly profilingIndirect: boolean;
+      readonly hotProfileAlloc?: HotProfileAllocation;
     } => {
-      const { plan, structured, guards } = compileRegion(
+      const { plan, structured, guards, wasCapped, entryDUseKind } = compileRegion(
         this.views.rom,
         this.cpu.romLength,
         analysis,
@@ -961,6 +1179,10 @@ export class JsJitRuntime {
           ...(options?.observedIndirectTargets
             ? { observedIndirectTargets: options.observedIndirectTargets }
             : {}),
+          ...(options?.excludedPcs ? { excludedPcs: options.excludedPcs } : {}),
+          ...(options?.profiledEntryD !== undefined
+            ? { profiledEntryD: options.profiledEntryD }
+            : {}),
         },
       );
       const entryStaticId = plan.blocks[0]?.staticBlockId ?? -1;
@@ -976,13 +1198,87 @@ export class JsJitRuntime {
         countPlanInstrs(plan) <= MAX_PROFILE_CANDIDATE_INSTRS &&
         entryPreds <= MAX_PROFILE_CANDIDATE_PREDS &&
         hasProfileableIndirectExit(structured.body);
+
+      let hotProfile: HotProfileEmitConfig | undefined;
+      let hotProfileAlloc: HotProfileAllocation | undefined;
+      if (
+        allowHotProf &&
+        (this.enableBranchProfile || this.enableEntryDProfile) &&
+        activeProfile.speculativeGuards &&
+        !profilingIndirect &&
+        !structured.hasLoop
+      ) {
+        const ifTargets =
+          this.enableBranchProfile && wasCapped
+            ? collectHotProfileIfTargets(structured.body, entryPc)
+            : [];
+        const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+        const wantEntryD =
+          this.enableEntryDProfile &&
+          (entryDUseKind === 'indirect' ||
+            entryDUseKind === 'addr' ||
+            entryDUseKind === 'branch') &&
+          entryPreds <= MAX_ENTRY_D_PROFILE_PREDS &&
+          (disabledMask & 2) === 0 &&
+          options?.profiledEntryD === undefined &&
+          !guards.some((g) => g.kind === 'RegEq' && g.slot === LocalSlot.D);
+        if (ifTargets.length > 0 || wantEntryD) {
+          const slotCount = 1 + (wantEntryD ? 2 : 0) + ifTargets.length * 2;
+          const baseSlot = cache.profileSlots.allocate(slotCount, cache.branchProfileCounters);
+          if (baseSlot >= 0) {
+            const entryCountSlot = baseSlot;
+            let cursor = baseSlot + 1;
+            const entryDSlot = wantEntryD ? cursor : -1;
+            if (wantEntryD) cursor += 2;
+            const ifArmSlots = new Map<
+              StructuredNode,
+              { readonly thenSlot: number; readonly elseSlot: number }
+            >();
+            const arms: Omit<BranchIfArmSpec, 'node'>[] = [];
+            for (const t of ifTargets) {
+              const thenSlot = cursor;
+              const elseSlot = cursor + 1;
+              cursor += 2;
+              ifArmSlots.set(t.node, { thenSlot, elseSlot });
+              arms.push({
+                thenPc: t.thenPc,
+                elsePc: t.elsePc,
+                thenOps: t.thenOps,
+                elseOps: t.elseOps,
+                thenSlot,
+                elseSlot,
+              });
+            }
+            hotProfile = { entryCountSlot, entryDSlot, ifArmSlots };
+            hotProfileAlloc = {
+              baseSlot,
+              slotCount,
+              entryDSlot,
+              arms,
+              origOps: countStructuredOps(structured.body),
+              origGuards: guards.length,
+              origHasLoop: structured.hasLoop,
+              origStructured: structured,
+              origReportGuardFallback: options?.reportGuardFallback !== false,
+            };
+          }
+        }
+      }
+
       const isWarnMode = activeProfile.illegalAccessMode === IllegalAccessMode.WARN;
       const pluginsEnabled = activeProfile.pluginsEnabled;
       const emitOpts: JsEmitOptions | undefined =
-        profilingIndirect || options?.reportGuardFallback === false || isWarnMode || pluginsEnabled
+        profilingIndirect ||
+        options?.reportGuardFallback === false ||
+        isWarnMode ||
+        pluginsEnabled ||
+        hotProfile !== undefined
           ? {
               ...(profilingIndirect ? { profileIndirectExits: true } : {}),
               ...(options?.reportGuardFallback === false ? { reportGuardFallback: false } : {}),
+              ...(hotProfile
+                ? { hotProfile, branchProfileCounters: cache.branchProfileCounters }
+                : {}),
               ...(isWarnMode
                 ? {
                     onWarn: (code: number, pc: number, addr: number) => {
@@ -1001,7 +1297,13 @@ export class JsJitRuntime {
             }
           : undefined;
       const emitted = emitJsRegion(structured, analysis, activeProfile, emitOpts);
-      return { structured, guards, emitted, profilingIndirect };
+      return {
+        structured,
+        guards,
+        emitted,
+        profilingIndirect,
+        ...(hotProfileAlloc ? { hotProfileAlloc } : {}),
+      };
     };
 
     const primaryPlanOptions = options?.skipStaticGuardEq
@@ -1009,7 +1311,12 @@ export class JsJitRuntime {
       : this.planOptions;
 
     try {
-      return compileOnce(profile, primaryPlanOptions, options?.allowIndirectProfile === true);
+      return compileOnce(
+        profile,
+        primaryPlanOptions,
+        options?.allowIndirectProfile === true,
+        options?.allowHotProfile === true,
+      );
     } catch (err) {
       console.warn(
         `[TurboHack JIT] Speculative compile fallback at PC ${entryPc}:`,
@@ -1027,7 +1334,7 @@ export class JsJitRuntime {
           )
         : profile;
       try {
-        return compileOnce(safeProfile, this.planOptions, false);
+        return compileOnce(safeProfile, this.planOptions, false, false);
       } catch {
         return compileOnce(
           safeProfile,
@@ -1040,6 +1347,7 @@ export class JsJitRuntime {
             enableGuardedTracing: false,
             enableIndirectLoopClosing: false,
           },
+          false,
           false,
         );
       }

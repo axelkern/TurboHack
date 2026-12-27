@@ -12,6 +12,7 @@ import { HACK_KBD_ADDR, HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/h
 import type { RomStaticAnalysis } from '../analyzer/staticAnalyzer.js';
 import { LocalSlot, type BranchCond, type ExitTarget, type ValId } from '../ir/ssaIr.js';
 import type { CompileProfile } from '../profile.js';
+import { BRANCH_PROFILE_SAMPLES, type HotProfileEmitConfig } from '../runtimeUtils.js';
 import type {
   ColdExitValues,
   StructuredNode,
@@ -28,6 +29,7 @@ export const BlockExitCode = {
   GUARD_FALLBACK: 4,
   INDIRECT_PROFILE: 5,
   SUSPECT_HALT: 6,
+  BRANCH_PROFILE: 7,
 } as const;
 export type BlockExitCodeValue = (typeof BlockExitCode)[keyof typeof BlockExitCode];
 
@@ -62,6 +64,8 @@ export interface JsEmitOptions {
   readonly onWarn?: (code: number, pc: number, addr: number) => void;
   readonly mmioRead?: (addr: number) => number;
   readonly mmioWrite?: (addr: number, val: number) => number;
+  readonly hotProfile?: HotProfileEmitConfig;
+  readonly branchProfileCounters?: Int32Array;
 }
 
 interface PromotedSlotEpoch {
@@ -145,8 +149,27 @@ function compileBlockFunction(
   warnCallback?: (code: number, pc: number, addr: number) => void,
   mmioRead?: (addr: number) => number,
   mmioWrite?: (addr: number, val: number) => number,
+  branchProfileCounters?: Int32Array,
 ): BlockFn {
   // Compiled Hack region functions execute pure numeric code generated internally from Hack ROMs.
+  if (branchProfileCounters) {
+    const argNames = ['__bp'];
+    const argValues: unknown[] = [branchProfileCounters];
+    if (warnCallback) {
+      argNames.push('onWarn');
+      argValues.push(warnCallback);
+    }
+    if (mmioRead && mmioWrite) {
+      argNames.push('mmioRead', 'mmioWrite');
+      argValues.push(mmioRead, mmioWrite);
+    }
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    const factory = new Function(
+      ...argNames,
+      `return function(ram, state) {\n${source}\n};`,
+    ) as unknown as (...args: unknown[]) => BlockFn;
+    return factory(...argValues);
+  }
   if (warnCallback && mmioRead && mmioWrite) {
     // eslint-disable-next-line @typescript-eslint/no-implied-eval
     const factory = new Function(
@@ -500,6 +523,9 @@ export function emitJsRegion(
   const onWarn = isWarnMode ? (options?.onWarn ?? noopWarn) : undefined;
   const mmioRead = pluginsEnabled ? (options?.mmioRead ?? noopMmioRead) : undefined;
   const mmioWrite = pluginsEnabled ? (options?.mmioWrite ?? noopMmioWrite) : undefined;
+  const hotProfile =
+    options?.hotProfile && options.branchProfileCounters ? options.hotProfile : undefined;
+  const branchProfileCounters = hotProfile ? options?.branchProfileCounters : undefined;
   const stats = collectTreeAnalysis(structured.body, profile);
 
   const fusedEq: FusedEqSubs = stats.hasDispatchLoop
@@ -546,6 +572,22 @@ export function emitJsRegion(
     lines.push(`// Region entry PC ${structured.entryPc}${entryLabel ? ` (${entryLabel})` : ''}`);
   }
   lines.push("'use strict';");
+  if (hotProfile) {
+    lines.push(`const __pcnt = __bp[${hotProfile.entryCountSlot}] | 0;`);
+    lines.push(
+      `if (__pcnt >= ${BRANCH_PROFILE_SAMPLES}) { state[${StateIndex.PC}] = ${structured.entryPc & 0x7fff}; return ${BlockExitCode.BRANCH_PROFILE}; }`,
+    );
+    lines.push(`__bp[${hotProfile.entryCountSlot}] = (__pcnt + 1) | 0;`);
+    if (hotProfile.entryDSlot >= 0) {
+      const candSlot = hotProfile.entryDSlot;
+      const netSlot = candSlot + 1;
+      lines.push(`const __pnet = __bp[${netSlot}] | 0;`);
+      lines.push(`const __pd = state[${StateIndex.D}] | 0;`);
+      lines.push(
+        `if (__pnet === 0) { __bp[${candSlot}] = __pd; __bp[${netSlot}] = 1; } else if ((__bp[${candSlot}] | 0) === __pd) { __bp[${netSlot}] = (__pnet + 1) | 0; } else { __bp[${netSlot}] = (__pnet - 1) | 0; }`,
+      );
+    }
+  }
   if (structured.writesA || structured.needsEntryA) {
     lines.push(`let a = ${structured.needsEntryA ? `state[${StateIndex.A}] | 0` : '0'};`);
   }
@@ -1725,16 +1767,33 @@ export function emitJsRegion(
       }
       case 'If': {
         const elseBranch = node.elseBranch;
+        const armSlots = hotProfile?.ifArmSlots.get(node);
         lines.push(`${indent}if (${formatCondForNode(node)}) {`);
         emitBranchedPair(
           () => {
+            if (armSlots) {
+              lines.push(
+                `${indent}  __bp[${armSlots.thenSlot}] = (__bp[${armSlots.thenSlot}] + 1) | 0;`,
+              );
+            }
             emitNode(node.thenBranch, `${indent}  `, null, inGuardFallback);
           },
           elseBranch
             ? () => {
+                if (armSlots) {
+                  lines.push(
+                    `${indent}  __bp[${armSlots.elseSlot}] = (__bp[${armSlots.elseSlot}] + 1) | 0;`,
+                  );
+                }
                 emitNode(elseBranch, `${indent}  `, null, inGuardFallback);
               }
-            : null,
+            : armSlots
+              ? () => {
+                  lines.push(
+                    `${indent}  __bp[${armSlots.elseSlot}] = (__bp[${armSlots.elseSlot}] + 1) | 0;`,
+                  );
+                }
+              : null,
           indent,
         );
         break;
@@ -2144,7 +2203,7 @@ export function emitJsRegion(
   emitNode(structured.body, '');
   const source = lines.join('\n');
   return {
-    fn: compileBlockFunction(source, onWarn, mmioRead, mmioWrite),
+    fn: compileBlockFunction(source, onWarn, mmioRead, mmioWrite, branchProfileCounters),
     source,
   };
 }

@@ -9,6 +9,7 @@
  */
 
 import {
+  BRANCH_PROFILE_OFFSET,
   ErrorCode,
   IllegalAccessMode,
   INITIAL_WASM_PAGES,
@@ -29,6 +30,7 @@ import { MMIO_UNMAPPED, MmioWriteResult } from '../../engine/plugins/types.js';
 import { HACK_KBD_ADDR, HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/hack/isa.js';
 import { LocalSlot, type BranchCond, type ExitTarget, type ValId } from '../ir/ssaIr.js';
 import type { CompileProfile } from '../profile.js';
+import { BRANCH_PROFILE_SAMPLES, type HotProfileEmitConfig } from '../runtimeUtils.js';
 import type {
   ColdExitValues,
   StructuredNode,
@@ -61,6 +63,7 @@ export const WasmExitTag = {
   SUSPECT_HALT: 4,
   CHAIN: 5,
   FAULT: 6,
+  BRANCH_PROFILE: 7,
 } as const;
 export type WasmExitTagValue = (typeof WasmExitTag)[keyof typeof WasmExitTag];
 
@@ -68,6 +71,7 @@ export type WasmExitTagValue = (typeof WasmExitTag)[keyof typeof WasmExitTag];
 export interface WasmEmitOptions {
   readonly profileIndirectExits?: boolean;
   readonly reportGuardFallback?: boolean;
+  readonly hotProfile?: HotProfileEmitConfig;
 }
 
 /** One region entry compiled into a batched multi-region WASM module. */
@@ -614,6 +618,7 @@ function emitRegionBody(
   const pluginsEnabled = profile.pluginsEnabled;
   const profileIndirectExits = emitOptions?.profileIndirectExits === true;
   const reportGuardFallback = emitOptions?.reportGuardFallback !== false;
+  const hotProfile = emitOptions?.hotProfile;
   const scan = collectWasmTreeAnalysis(structured.body, profile);
   // Disable single-budget inlining in STOP mode so LOCAL_BUDGET stays exact at faulting ops.
   const inlineSingleBudget =
@@ -2141,9 +2146,22 @@ function emitRegionBody(
         const savedGuardByteBase = new Map(guardByteBaseLocals);
         const savedGuardBounds = new Map(guardRangeBounds);
         const savedGuardPtrs = new Map(guardPtrOrigins);
+        const armSlots = hotProfile?.ifArmSlots.get(node);
+        const emitIncProfileSlot = (slot: number): void => {
+          const byteOff = BRANCH_PROFILE_OFFSET + slot * 4;
+          code.i32Const(0);
+          code.i32Const(0);
+          code.i32Load(byteOff);
+          code.i32Const(1);
+          code.op(WasmOp.I32_ADD);
+          code.i32Store(byteOff);
+        };
         emitCond(node.condVal, node.cond, node);
         code.ifVoid();
         pushFrame({ kind: 'if' });
+        if (armSlots) {
+          emitIncProfileSlot(armSlots.thenSlot);
+        }
         emitNode(node.thenBranch, inGuardFallback, false, inDispatchLoop);
         if (node.elseBranch) {
           constMap.clear();
@@ -2159,7 +2177,13 @@ function emitRegionBody(
           guardPtrOrigins.clear();
           for (const [k, v] of savedGuardPtrs) guardPtrOrigins.set(k, v);
           code.elseOp();
+          if (armSlots) {
+            emitIncProfileSlot(armSlots.elseSlot);
+          }
           emitNode(node.elseBranch, inGuardFallback, false, inDispatchLoop);
+        } else if (armSlots) {
+          code.elseOp();
+          emitIncProfileSlot(armSlots.elseSlot);
         }
         popFrame();
         code.end();
@@ -2894,6 +2918,65 @@ function emitRegionBody(
     }
   };
 
+  if (hotProfile) {
+    const pLocal = allocLocal();
+    const countOff = BRANCH_PROFILE_OFFSET + hotProfile.entryCountSlot * 4;
+    code.i32Const(0);
+    code.i32Load(countOff);
+    code.localTee(pLocal);
+    code.i32Const(BRANCH_PROFILE_SAMPLES);
+    code.op(WasmOp.I32_GE_S);
+    code.ifVoid();
+    emitStoreSourcePc();
+    code.i32Const((WasmExitTag.BRANCH_PROFILE << 16) | (entryPc & 0x7fff));
+    code.localGet(LOCAL_A);
+    code.localGet(LOCAL_D);
+    code.localGet(LOCAL_BUDGET);
+    code.ret();
+    code.end();
+
+    code.i32Const(0);
+    code.localGet(pLocal);
+    code.i32Const(1);
+    code.op(WasmOp.I32_ADD);
+    code.i32Store(countOff);
+
+    if (hotProfile.entryDSlot >= 0) {
+      const candOff = BRANCH_PROFILE_OFFSET + hotProfile.entryDSlot * 4;
+      const netOff = candOff + 4;
+      code.i32Const(0);
+      code.i32Load(netOff);
+      code.localTee(pLocal);
+      code.op(WasmOp.I32_EQZ);
+      code.ifVoid();
+      code.i32Const(0);
+      code.localGet(LOCAL_D);
+      code.i32Store(candOff);
+      code.i32Const(0);
+      code.i32Const(1);
+      code.i32Store(netOff);
+      code.elseOp();
+      code.i32Const(0);
+      code.i32Load(candOff);
+      code.localGet(LOCAL_D);
+      code.op(WasmOp.I32_EQ);
+      code.ifVoid();
+      code.i32Const(0);
+      code.localGet(pLocal);
+      code.i32Const(1);
+      code.op(WasmOp.I32_ADD);
+      code.i32Store(netOff);
+      code.elseOp();
+      code.i32Const(0);
+      code.localGet(pLocal);
+      code.i32Const(1);
+      code.op(WasmOp.I32_SUB);
+      code.i32Store(netOff);
+      code.end();
+      code.end();
+    }
+  }
+
   emitNode(structured.body);
   code.op(WasmOp.UNREACHABLE);
   code.end();
@@ -2970,8 +3053,12 @@ export function emitWasmRegionBatch(
     const funcIdx = nextImportFuncIdx + i;
     funcTypeIndices.push(new Uint8Array([0]));
     elemSegments.push(encodeActiveElemSegment(pc, [funcIdx]));
-    // Exclude PROFILING targets so callers keep dispatching via env.tbl until PIC finishes.
-    if (directTargetFuncIdx && item.emitOptions?.profileIndirectExits !== true) {
+    // Exclude PROFILING targets so callers keep dispatching via env.tbl until profiling finishes.
+    if (
+      directTargetFuncIdx &&
+      item.emitOptions?.profileIndirectExits !== true &&
+      item.emitOptions?.hotProfile === undefined
+    ) {
       directTargetFuncIdx.set(pc, funcIdx);
     }
   }

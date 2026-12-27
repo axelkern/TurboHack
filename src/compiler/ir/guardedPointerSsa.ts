@@ -1768,6 +1768,7 @@ export function classifyEntryDUse(region: IrRegion): EntryDUseKind {
   const b0 = region.blocks[0];
   if (!b0) return 'none';
   const dVals = new Set<ValId>();
+  const dStoredConstAddrs = new Set<number>();
   let sawEntryD = false;
   let stoppedCollectingD = false;
   let hasAddrUse = false;
@@ -1783,7 +1784,24 @@ export function classifyEntryDUse(region: IrRegion): EntryDUseKind {
       continue;
     }
     if (!sawEntryD) continue;
-    if (op.kind === 'AluUnary' && dVals.has(op.src)) {
+    if (
+      op.kind === 'StoreRam' &&
+      op.constAddr !== null &&
+      op.constAddr >= 0 &&
+      op.constAddr < HACK_RAM_SIZE
+    ) {
+      if (dVals.has(op.val)) {
+        dStoredConstAddrs.add(op.constAddr);
+      } else {
+        dStoredConstAddrs.delete(op.constAddr);
+      }
+    } else if (
+      op.kind === 'LoadRam' &&
+      op.constAddr !== null &&
+      dStoredConstAddrs.has(op.constAddr)
+    ) {
+      dVals.add(op.dst);
+    } else if (op.kind === 'AluUnary' && dVals.has(op.src)) {
       dVals.add(op.dst);
     } else if (op.kind === 'AluBinary' && (dVals.has(op.lhs) || dVals.has(op.rhs))) {
       dVals.add(op.dst);

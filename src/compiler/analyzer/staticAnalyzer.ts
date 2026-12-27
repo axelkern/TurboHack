@@ -97,6 +97,7 @@ export interface RegionPlan {
   readonly pcToLocalBlock: ReadonlyMap<number, number>;
   readonly isLoopRegion: boolean;
   readonly loopHeaderLocalId: number | null;
+  readonly wasCapped?: boolean;
 }
 
 /** Whole-ROM static analysis artifacts cached per loaded ROM. */
@@ -862,6 +863,23 @@ export function isSmallIndirectHelperBlock(analysis: RomStaticAnalysis, blockId:
   return len >= 2 && len <= 12;
 }
 
+/**
+ * Returns `true` when `blockId` is a terminal shared acyclic indirect-exit stub
+ * (`13..56` instructions, no direct successors, `>= 2` static predecessors, not a loop header),
+ * such as a VM `CALL`/`RETURN` trampoline eligible for bounded tail duplication.
+ */
+export function isMediumIndirectStubBlock(analysis: RomStaticAnalysis, blockId: number): boolean {
+  if (blockId < 0 || analysis.loopsByHeader.has(blockId)) {
+    return false;
+  }
+  const b = analysis.blocks[blockId];
+  if (!b || !b.hasIndirectExit || b.succDirect.length !== 0 || b.preds.length < 2) {
+    return false;
+  }
+  const len = b.endPc - b.startPc;
+  return len >= 13 && len <= 56;
+}
+
 /** Trip-count metadata for a tiny 1-block constant-`D` self-loop eligible for unrolling. */
 export interface ConstantTripLoopInfo {
   readonly trips: number;
@@ -935,6 +953,7 @@ function expandAcyclicPlan(
   maxInstrs: number,
   opts: RegionPlanOptions,
   allowBackEdgeToStaticId: number | null = null,
+  coldStaticIds?: ReadonlySet<number>,
 ): RegionPlan | null {
   const entryBlock = analysis.blocks[startId];
   if (!entryBlock || maxBlocks <= 0) {
@@ -944,6 +963,7 @@ function expandAcyclicPlan(
   const selectedStaticIds: number[] = [startId];
   const included = new Set<number>([startId]);
   let totalInstrs = entryBlock.endPc - entryBlock.startPc;
+  let wasCapped = false;
 
   const isProperDiamondMerge = (curId: number, cur: BasicBlock, nextId: number): boolean => {
     if (canReachInSubgraph(nextId, curId, included, analysis.blocks)) {
@@ -959,15 +979,18 @@ function expandAcyclicPlan(
   };
 
   // Breadth-first expansion of eligible direct acyclic successors that do not close cycles.
+  // Keep `coldStaticIds` separate from `excludedStaticIds` so predecessors branching to cold
+  // arms remain eligible while the cold arm itself stays out-of-line.
   let cursor = 0;
-  while (cursor < selectedStaticIds.length && selectedStaticIds.length < maxBlocks) {
+  while (cursor < selectedStaticIds.length) {
     const curId = selectedStaticIds[cursor++];
     if (curId === undefined) break;
     const cur = analysis.blocks[curId];
     if (!cur) continue;
     for (const succId of cur.succDirect) {
-      if (selectedStaticIds.length >= maxBlocks) break;
-      if (included.has(succId) || excludedStaticIds.has(succId)) continue;
+      if (included.has(succId) || excludedStaticIds.has(succId) || coldStaticIds?.has(succId)) {
+        continue;
+      }
       if (!shouldInlineSuccessor(analysis, succId, opts)) continue;
       const succ = analysis.blocks[succId];
       if (!succ) continue;
@@ -983,11 +1006,21 @@ function expandAcyclicPlan(
       ) {
         continue;
       }
+      if (selectedStaticIds.length >= maxBlocks) {
+        wasCapped = true;
+        break;
+      }
       const len = succ.endPc - succ.startPc;
-      if (totalInstrs + len > maxInstrs) continue;
+      if (totalInstrs + len > maxInstrs) {
+        wasCapped = true;
+        continue;
+      }
       included.add(succId);
       selectedStaticIds.push(succId);
       totalInstrs += len;
+    }
+    if (selectedStaticIds.length >= maxBlocks && wasCapped) {
+      break;
     }
   }
 
@@ -1007,6 +1040,7 @@ function expandAcyclicPlan(
     pcToLocalBlock,
     isLoopRegion: false,
     loopHeaderLocalId: null,
+    ...(wasCapped ? { wasCapped: true } : {}),
   };
 }
 
@@ -1022,10 +1056,16 @@ export function planAcyclicContinuation(
   remainingInstrs: number,
   opts: RegionPlanOptions = DEFAULT_REGION_PLAN_OPTIONS,
   allowBackEdgeToStaticId: number | null = null,
+  coldStaticIds?: ReadonlySet<number>,
 ): RegionPlan | null {
   const pc = startPc & 0x7fff;
   const startId = analysis.pcToBlockId[pc] ?? -1;
-  if (startId < 0 || excludedStaticIds.has(startId) || remainingBlocks <= 0) {
+  if (
+    startId < 0 ||
+    excludedStaticIds.has(startId) ||
+    coldStaticIds?.has(startId) ||
+    remainingBlocks <= 0
+  ) {
     return null;
   }
   if (!shouldInlineSuccessor(analysis, startId, opts)) {
@@ -1051,6 +1091,7 @@ export function planAcyclicContinuation(
     remainingInstrs,
     opts,
     allowBackEdgeToStaticId,
+    coldStaticIds,
   );
 }
 
@@ -1064,6 +1105,7 @@ export function planRegionAt(
   analysis: RomStaticAnalysis,
   entryPc: number,
   options?: Partial<RegionPlanOptions>,
+  coldStaticIds?: ReadonlySet<number>,
 ): RegionPlan {
   const opts: RegionPlanOptions = { ...DEFAULT_REGION_PLAN_OPTIONS, ...options };
   const pc = entryPc & 0x7fff;
@@ -1141,6 +1183,8 @@ export function planRegionAt(
       opts.maxAcyclicBlocks,
       opts.maxAcyclicInstrs,
       opts,
+      null,
+      coldStaticIds,
     ) ?? {
       entryPc: pc,
       blocks: [],

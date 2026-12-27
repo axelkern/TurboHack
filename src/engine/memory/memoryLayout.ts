@@ -75,6 +75,10 @@ export const WASM_SCRATCH_FAULT_ADDR = WASM_SCRATCH_OFFSET + 28;
 export const WASM_SCRATCH_WARNINGS = WASM_SCRATCH_OFFSET + 32;
 export const WASM_SCRATCH_INT32_LEN = 12;
 
+// Free space `0x52000..0x56FFF`: inline branch-bias & entry-D profiling counters.
+export const BRANCH_PROFILE_OFFSET = 0x52000;
+export const BRANCH_PROFILE_INT32_LEN = 1024; // 4 KiB (0x52000..0x52FFF)
+
 export const WARNING_LOG_HEADER_OFFSET = 0x57000;
 export const WARNING_LOG_HEADER_LEN = 4;
 export const WARNING_LOG_ENTRIES_OFFSET = 0x57010;
@@ -324,6 +328,7 @@ export interface SharedMemoryViews {
   readonly vramU32: Uint32Array;
   readonly rom: Uint16Array;
   readonly hitCounters: Uint32Array;
+  readonly branchProfile: Int32Array;
   readonly warningLogHeader: Int32Array;
   readonly warningLogEntries: Int32Array;
   readonly jitLogHeader: Int32Array;
@@ -411,6 +416,7 @@ export function attachMemoryViews(buffer: ArrayBufferLike, isShared: boolean): S
     vramU32: new Uint32Array(buffer, VRAM_OFFSET, VRAM_U32_WORDS),
     rom: new Uint16Array(buffer, ROM_OFFSET, MAX_ROM_WORDS),
     hitCounters: new Uint32Array(buffer, HIT_COUNTERS_OFFSET, HIT_COUNTERS_WORDS),
+    branchProfile: new Int32Array(buffer, BRANCH_PROFILE_OFFSET, BRANCH_PROFILE_INT32_LEN),
     warningLogHeader: new Int32Array(buffer, WARNING_LOG_HEADER_OFFSET, WARNING_LOG_HEADER_LEN),
     warningLogEntries: new Int32Array(
       buffer,

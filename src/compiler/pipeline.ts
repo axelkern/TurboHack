@@ -8,6 +8,7 @@
 import {
   analyzeConstantTripSelfLoop,
   DEFAULT_REGION_PLAN_OPTIONS,
+  isMediumIndirectStubBlock,
   isSmallIndirectHelperBlock,
   NO_CONST_A,
   NO_CONST_D,
@@ -64,6 +65,8 @@ export interface BuiltRegionOptions {
   readonly allowRegEqA?: boolean;
   readonly allowRegEqD?: boolean;
   readonly observedIndirectTargets?: readonly number[];
+  readonly excludedPcs?: readonly number[];
+  readonly profiledEntryD?: number;
 }
 
 /** Combined plan + optimized IR (plus optional raw IR) produced by `buildOptimizedRegion()`. */
@@ -77,6 +80,8 @@ export interface BuiltRegionResult {
 export interface CompiledRegionResult extends BuiltRegionResult {
   readonly structured: StructuredRegion;
   readonly guards: readonly GuardSpec[];
+  readonly wasCapped: boolean;
+  readonly entryDUseKind: EntryDUseKind;
 }
 
 function cloneIrBlockShallow(block: IrBlock): IrBlock {
@@ -303,12 +308,16 @@ interface InternalBuildConfig {
   readonly forceLiveEntryA?: boolean;
   readonly forceLiveEntryD?: boolean;
   readonly allowLoopContinuations?: boolean;
+  readonly coldStaticIds?: ReadonlySet<number>;
 }
 
 const MAX_LOOP_CONTINUATION_HOPS = 2;
 const MAX_LOOP_EXTRA_BLOCKS = 6;
 const MAX_LOOP_EXTRA_INSTRS = 48;
+const MAX_LOOP_EXTRA_STUB_INSTRS = 96;
+const MAX_ACYCLIC_STUB_SLACK_INSTRS = 48;
 const MAX_HELPER_REINLINE_PER_PC = 3;
+const MAX_MED_STUB_REINLINE = 1;
 const MAX_UNROLL_TRIPS = 8;
 
 interface GuardedPtrMutable {
@@ -353,6 +362,7 @@ interface InternalBuildOutput {
   readonly pointers: readonly GuardedPointerRange[];
   readonly totalEliminatedMemOps: number;
   readonly totalNewlyGuardedOps: number;
+  readonly wasCapped: boolean;
 }
 
 function tryCloseLoopOnEntryPc(
@@ -395,6 +405,7 @@ function runRegionPipeline(
 ): InternalBuildOutput {
   const { options, captureRaw, initialPlan, useGuardedPointerSsa, entryLowRamConsts, resumeFrom } =
     cfg;
+  const coldStaticIds = cfg.coldStaticIds;
   const ir = cloneIrRegion(resumeFrom ? resumeFrom.ir : cfg.rawInitialIr);
   const rawBlocks: IrBlock[] | null = captureRaw
     ? cfg.rawInitialIr.blocks.map((b) => cloneIrBlockShallow(b))
@@ -404,6 +415,10 @@ function runRegionPipeline(
   const ptrMap = new Map<number, GuardedPtrMutable>();
   let totalEliminatedMemOps = 0;
   let totalNewlyGuardedOps = 0;
+  let wasCapped = initialPlan.wasCapped === true;
+  let loopMedStubCount = 0;
+  let acyclicMedStubCount = 0;
+  const medStubReinlineCounts = new Map<number, number>();
   const allowBackEdgeId = options.enableIndirectLoopClosing
     ? (initialPlan.blocks[0]?.staticBlockId ?? null)
     : null;
@@ -534,31 +549,67 @@ function runRegionPipeline(
       const baseLoopInstrs = totalInstrs;
       for (let hop = 0; hop < MAX_LOOP_CONTINUATION_HOPS; hop++) {
         const remBlocks = MAX_LOOP_EXTRA_BLOCKS - (planBlocks.length - baseLoopBlocks);
-        const remInstrs = MAX_LOOP_EXTRA_INSTRS - (totalInstrs - baseLoopInstrs);
-        if (remBlocks <= 0 || remInstrs <= 0) break;
+        const usedExtraInstrs = totalInstrs - baseLoopInstrs;
+        const remInstrs = MAX_LOOP_EXTRA_INSTRS - usedExtraInstrs;
+        if (remBlocks <= 0) break;
 
         let chosenPc = -1;
         let chosenSubPlan: RegionPlan | null = null;
+        let chosenIsMedStub = false;
         for (const candidatePc of collectDirectExitPcs(ir.blocks)) {
           if (candidatePc >= romLength || pcContainedInSpecs(planBlocks, candidatePc)) {
             continue;
           }
-          const subPlan = planAcyclicContinuation(
-            analysis,
-            candidatePc,
-            excludedStaticIds,
-            remBlocks,
-            remInstrs,
-            options,
-            allowBackEdgeId,
-          );
+          const candId = analysis.pcToBlockId[candidatePc] ?? -1;
+          if (candId >= 0 && coldStaticIds?.has(candId)) {
+            continue;
+          }
+          let subPlan: RegionPlan | null = null;
+          if (remInstrs > 0) {
+            subPlan = planAcyclicContinuation(
+              analysis,
+              candidatePc,
+              excludedStaticIds,
+              remBlocks,
+              remInstrs,
+              options,
+              allowBackEdgeId,
+              coldStaticIds,
+            );
+          }
           if (subPlan) {
             chosenPc = candidatePc;
             chosenSubPlan = subPlan;
             break;
           }
+          // P4 #14b: Allow 1 terminal medium indirect-exit stub (e.g. VM_RETURN) in loop epilogues.
+          if (candId >= 0 && loopMedStubCount < 1 && isMediumIndirectStubBlock(analysis, candId)) {
+            const stubBlock = analysis.blocks[candId];
+            const stubLen = stubBlock ? stubBlock.endPc - stubBlock.startPc : 0;
+            if (stubLen > 0 && usedExtraInstrs + stubLen <= MAX_LOOP_EXTRA_STUB_INSTRS) {
+              const stubPlan = planAcyclicContinuation(
+                analysis,
+                candidatePc,
+                excludedStaticIds,
+                remBlocks,
+                stubLen,
+                options,
+                allowBackEdgeId,
+                coldStaticIds,
+              );
+              if (stubPlan) {
+                chosenPc = candidatePc;
+                chosenSubPlan = stubPlan;
+                chosenIsMedStub = true;
+                break;
+              }
+            }
+          }
         }
         if (!chosenSubPlan || chosenPc < 0) break;
+        if (chosenIsMedStub) {
+          loopMedStubCount++;
+        }
 
         const subIr = liftRegion(rom, romLength, chosenSubPlan, profile, ir.nextValId);
         const baseIrId = ir.blocks.length;
@@ -675,6 +726,7 @@ function runRegionPipeline(
       pointers: buildRangePointersFromMap(ptrMap),
       totalEliminatedMemOps,
       totalNewlyGuardedOps,
+      wasCapped,
       ...(rawBlocks
         ? {
             rawIr: {
@@ -693,12 +745,18 @@ function runRegionPipeline(
 
   let closedOnEntry = false;
   for (let hop = 0; hop < options.maxContinuationHops; hop++) {
-    const hasNonEntryDirectExit = collectDirectExitPcs(ir.blocks).some(
-      (candidatePc) =>
-        candidatePc !== initialPlan.entryPc &&
-        candidatePc < romLength &&
-        !pcContainedInSpecs(planBlocks, candidatePc),
-    );
+    const directExitPcs = collectDirectExitPcs(ir.blocks);
+    const hasNonEntryDirectExit = directExitPcs.some((candidatePc) => {
+      if (
+        candidatePc === initialPlan.entryPc ||
+        candidatePc >= romLength ||
+        pcContainedInSpecs(planBlocks, candidatePc)
+      ) {
+        return false;
+      }
+      const candId = analysis.pcToBlockId[candidatePc] ?? -1;
+      return candId < 0 || !coldStaticIds?.has(candId);
+    });
     if (
       !hasNonEntryDirectExit &&
       options.enableIndirectLoopClosing &&
@@ -717,36 +775,50 @@ function runRegionPipeline(
     const remainingBlocks = options.maxAcyclicBlocks - planBlocks.length;
     const remainingInstrs = options.maxAcyclicInstrs - totalInstrs;
     if (remainingBlocks <= 0 || remainingInstrs <= 0) {
+      if (hasNonEntryDirectExit) {
+        wasCapped = true;
+      }
       break;
     }
 
     let chosenPc = -1;
     let chosenSubPlan: RegionPlan | null = null;
     let chosenIsReinline = false;
-    const directExitPcs = collectDirectExitPcs(ir.blocks);
+    let chosenIsMedStub = false;
     for (const candidatePc of directExitPcs) {
       if (candidatePc >= romLength || candidatePc === initialPlan.entryPc) {
         continue;
       }
-      const alreadyInRegion = pcContainedInSpecs(planBlocks, candidatePc);
       const candId = analysis.pcToBlockId[candidatePc] ?? -1;
+      if (candId >= 0 && coldStaticIds?.has(candId)) {
+        continue;
+      }
+      const alreadyInRegion = pcContainedInSpecs(planBlocks, candidatePc);
+      const isMedStub = candId >= 0 && isMediumIndirectStubBlock(analysis, candId);
       const canReinlineHelper =
         alreadyInRegion &&
         candId >= 0 &&
         isSmallIndirectHelperBlock(analysis, candId) &&
         (helperReinlineCounts.get(candidatePc) ?? 0) < MAX_HELPER_REINLINE_PER_PC;
-      if (alreadyInRegion && !canReinlineHelper) {
+      const canReinlineMedStub =
+        alreadyInRegion &&
+        isMedStub &&
+        coldStaticIds !== undefined &&
+        coldStaticIds.size > 0 &&
+        acyclicMedStubCount < 1 &&
+        (medStubReinlineCounts.get(candidatePc) ?? 0) < MAX_MED_STUB_REINLINE;
+      if (alreadyInRegion && !canReinlineHelper && !canReinlineMedStub) {
         continue;
       }
       const planExcluded =
-        canReinlineHelper && excludedStaticIds.has(candId)
+        (canReinlineHelper || canReinlineMedStub) && excludedStaticIds.has(candId)
           ? (() => {
               const copy = new Set(excludedStaticIds);
               copy.delete(candId);
               return copy;
             })()
           : excludedStaticIds;
-      const subPlan = planAcyclicContinuation(
+      let subPlan = planAcyclicContinuation(
         analysis,
         candidatePc,
         planExcluded,
@@ -754,11 +826,49 @@ function runRegionPipeline(
         remainingInstrs,
         options,
         allowBackEdgeId,
+        coldStaticIds,
       );
+      let usedMedStubSlack = false;
+      if (!subPlan && isMedStub && candId >= 0) {
+        const stubBlock = analysis.blocks[candId];
+        const stubLen = stubBlock ? stubBlock.endPc - stubBlock.startPc : 0;
+        if (
+          stubLen > remainingInstrs &&
+          acyclicMedStubCount < 1 &&
+          stubLen <= remainingInstrs + MAX_ACYCLIC_STUB_SLACK_INSTRS
+        ) {
+          subPlan = planAcyclicContinuation(
+            analysis,
+            candidatePc,
+            planExcluded,
+            remainingBlocks,
+            stubLen,
+            options,
+            allowBackEdgeId,
+            coldStaticIds,
+          );
+          usedMedStubSlack = subPlan !== null;
+        }
+      }
+      if (!subPlan && !alreadyInRegion && candId >= 0) {
+        const startBlock = analysis.blocks[candId];
+        if (
+          startBlock &&
+          !excludedStaticIds.has(candId) &&
+          !analysis.loopsByHeader.has(candId) &&
+          startBlock.endPc - startBlock.startPc > remainingInstrs
+        ) {
+          wasCapped = true;
+        }
+      }
       if (subPlan) {
         chosenPc = candidatePc;
         chosenSubPlan = subPlan;
-        chosenIsReinline = canReinlineHelper;
+        chosenIsReinline = canReinlineHelper || canReinlineMedStub;
+        chosenIsMedStub = isMedStub && (canReinlineMedStub || usedMedStubSlack);
+        if (subPlan.wasCapped) {
+          wasCapped = true;
+        }
         break;
       }
     }
@@ -887,7 +997,14 @@ function runRegionPipeline(
     }
 
     if (chosenIsReinline) {
-      helperReinlineCounts.set(chosenPc, (helperReinlineCounts.get(chosenPc) ?? 0) + 1);
+      if (chosenIsMedStub) {
+        medStubReinlineCounts.set(chosenPc, (medStubReinlineCounts.get(chosenPc) ?? 0) + 1);
+      } else {
+        helperReinlineCounts.set(chosenPc, (helperReinlineCounts.get(chosenPc) ?? 0) + 1);
+      }
+    }
+    if (chosenIsMedStub) {
+      acyclicMedStubCount++;
     }
 
     const subIr = liftRegion(rom, romLength, chosenSubPlan, profile, ir.nextValId);
@@ -981,6 +1098,7 @@ function runRegionPipeline(
     pointers: buildRangePointersFromMap(ptrMap),
     totalEliminatedMemOps,
     totalNewlyGuardedOps,
+    wasCapped,
     ...(rawBlocks
       ? {
           rawIr: {
@@ -1236,6 +1354,7 @@ interface EntryConstDCandidate {
   readonly value: number;
   readonly useKind: EntryDUseKind;
   readonly isStatic: boolean;
+  readonly isProfiled: boolean;
 }
 
 function resolveEntryConstDCandidate(
@@ -1255,16 +1374,27 @@ function resolveEntryConstDCandidate(
   }
   const staticD = analysis.entryConstD[pc] ?? NO_CONST_D;
   if (staticD !== NO_CONST_D) {
-    return { value: toSigned16(staticD), useKind, isStatic: true };
+    return { value: toSigned16(staticD), useKind, isStatic: true, isProfiled: false };
   }
   if (dominantIndirectRamAddr !== null && useKind !== 'data') {
     const domD = analysis.dominantIndirectExitDByRamAddr.get(dominantIndirectRamAddr);
     if (domD !== undefined) {
-      return { value: toSigned16(domD), useKind, isStatic: true };
+      return { value: toSigned16(domD), useKind, isStatic: true, isProfiled: false };
     }
   }
+  if (
+    options?.profiledEntryD !== undefined &&
+    (useKind === 'indirect' || useKind === 'addr' || useKind === 'branch')
+  ) {
+    return {
+      value: toSigned16(options.profiledEntryD),
+      useKind,
+      isStatic: false,
+      isProfiled: true,
+    };
+  }
   if (options?.liveD !== undefined && useKind === 'indirect' && entryPreds <= 7) {
-    return { value: toSigned16(options.liveD), useKind, isStatic: false };
+    return { value: toSigned16(options.liveD), useKind, isStatic: false, isProfiled: false };
   }
   return null;
 }
@@ -1333,7 +1463,18 @@ export function compileRegion(
   const allowSpeculativeGuards = profile.speculativeGuards;
   const observedTargets = options?.observedIndirectTargets;
   const hasObservedTargets = observedTargets !== undefined && observedTargets.length > 0;
-  const initialPlan = planRegionAt(rom, analysis, pc, planOptions);
+  let coldStaticIds: Set<number> | undefined;
+  const rootStaticId = analysis.pcToBlockId[pc] ?? -1;
+  if (options?.excludedPcs && options.excludedPcs.length > 0) {
+    for (const exPc of options.excludedPcs) {
+      const exId = analysis.pcToBlockId[exPc & 0x7fff] ?? -1;
+      if (exId >= 0 && exId !== rootStaticId) {
+        coldStaticIds ??= new Set<number>();
+        coldStaticIds.add(exId);
+      }
+    }
+  }
+  const initialPlan = planRegionAt(rom, analysis, pc, planOptions, coldStaticIds);
   const rawInitialIr = liftRegion(rom, romLength, initialPlan, profile, 0);
   const entryStaticId = initialPlan.blocks[0]?.staticBlockId ?? -1;
   const entryPreds = entryStaticId >= 0 ? (analysis.blocks[entryStaticId]?.preds.length ?? 0) : 0;
@@ -1358,6 +1499,7 @@ export function compileRegion(
     initialPlan,
     rawInitialIr,
     useGuardedPointerSsa: false,
+    coldStaticIds,
   });
   let fallbackStructured = structureRegion(baseline.optimizedIr);
   if (
@@ -1373,11 +1515,13 @@ export function compileRegion(
       rawInitialIr,
       useGuardedPointerSsa: false,
       allowLoopContinuations: false,
+      coldStaticIds,
     });
     fallbackStructured = structureRegion(baseline.optimizedIr);
   }
   const baseIndirectCount = countIndirectExits(baseline.optimizedIr);
   const baseOpCount = countRegionOps(baseline.optimizedIr);
+  const entryDUseKind = classifyEntryDUse(baseline.preDce?.ir ?? baseline.optimizedIr);
 
   let cleanLoopBaseline: {
     readonly output: InternalBuildOutput;
@@ -1403,6 +1547,7 @@ export function compileRegion(
         rawInitialIr,
         useGuardedPointerSsa: false,
         allowLoopContinuations: false,
+        coldStaticIds,
       });
       cleanLoopBaseline = {
         output,
@@ -1419,6 +1564,7 @@ export function compileRegion(
     optimizedIr: IrRegion,
     structured: StructuredRegion,
     guards: readonly GuardSpec[],
+    wasCapped: boolean,
   ): CompiledRegionResult => ({
     plan,
     optimizedIr,
@@ -1434,6 +1580,8 @@ export function compileRegion(
       profile,
     ),
     guards,
+    wasCapped,
+    entryDUseKind,
   });
 
   // M3b: GuardEq (profile-guided observed `ram[r] === val`, or static `ram[r] === entryPc`) +
@@ -1478,6 +1626,7 @@ export function compileRegion(
         liveRam: options?.liveRam,
         forceLiveEntryA: fallbackStructured.needsEntryA,
         forceLiveEntryD: fallbackStructured.needsEntryD,
+        coldStaticIds,
       });
       const fastStructured = structureRegion(spec.optimizedIr);
       const resolvedIndirect = countIndirectExits(spec.optimizedIr) < baseIndirectCount;
@@ -1524,6 +1673,7 @@ export function compileRegion(
                 liveRam: options?.liveRam,
                 forceLiveEntryA: fallbackStructured.needsEntryA,
                 forceLiveEntryD: true,
+                coldStaticIds,
               });
               const ptrGuardsWithD = specWithD.usedPointerGuard
                 ? buildPointerGuards(specWithD.optimizedIr, specWithD.pointers)
@@ -1558,6 +1708,7 @@ export function compileRegion(
                     specWithD.optimizedIr,
                     wrapGuardedRegion(guardsWithD, fastWithD, fallbackStructured, hoistWithD),
                     guardsWithD,
+                    specWithD.wasCapped,
                   );
                 }
               }
@@ -1576,6 +1727,7 @@ export function compileRegion(
             spec.optimizedIr,
             wrapGuardedRegion(guards, fastStructured, fallbackStructured, hoistGuards),
             guards,
+            spec.wasCapped,
           );
         }
       }
@@ -1604,6 +1756,7 @@ export function compileRegion(
         liveRam: options?.liveRam,
         forceLiveEntryA: fallbackStructured.needsEntryA,
         forceLiveEntryD: fallbackStructured.needsEntryD,
+        coldStaticIds,
       });
       const isWorthwhilePic = (candidate: InternalBuildOutput): boolean =>
         candidate.optimizedIr.isLoopRegion && !baseline.optimizedIr.isLoopRegion;
@@ -1622,6 +1775,7 @@ export function compileRegion(
             liveRam: options?.liveRam,
             forceLiveEntryA: fallbackStructured.needsEntryA,
             forceLiveEntryD: fallbackStructured.needsEntryD,
+            coldStaticIds,
           });
         }
         const fastStructured = structureRegion(spec.optimizedIr);
@@ -1640,10 +1794,11 @@ export function compileRegion(
               spec.optimizedIr,
               wrapGuardedRegion(ptrGuards, fastStructured, fallbackStructured, hoistGuards),
               ptrGuards,
+              spec.wasCapped,
             );
           }
         } else if (isWorthwhilePic(spec)) {
-          return finishResult(spec.plan, spec.optimizedIr, fastStructured, []);
+          return finishResult(spec.plan, spec.optimizedIr, fastStructured, [], spec.wasCapped);
         }
       }
     }
@@ -1688,6 +1843,7 @@ export function compileRegion(
         forceLiveEntryA: true,
         forceLiveEntryD: bFallback.needsEntryD,
         allowLoopContinuations: false,
+        coldStaticIds,
       });
       const fastStructured = structureRegion(spec.optimizedIr);
       if (fastStructured.body.kind === 'DispatchLoop') {
@@ -1709,6 +1865,7 @@ export function compileRegion(
             spec.optimizedIr,
             wrapGuardedRegion(guards, fastStructured, bFallback, hoistGuards),
             guards,
+            spec.wasCapped,
           );
         }
       }
@@ -1778,6 +1935,7 @@ export function compileRegion(
         forceLiveEntryA: bFallback.needsEntryA,
         forceLiveEntryD: true,
         allowLoopContinuations: false,
+        coldStaticIds,
       });
       const fastStructured = structureRegion(spec.optimizedIr);
       if (fastStructured.body.kind === 'DispatchLoop') {
@@ -1804,7 +1962,9 @@ export function compileRegion(
             (spec.optimizedIr.isLoopRegion ||
               specOpCount <= Math.floor(bOps * 0.95) ||
               spec.totalNewlyGuardedOps > 0)) ||
-          (candD.isStatic && bOps - specOpCount >= 4 && specOpCount <= Math.floor(bOps * 0.85)));
+          ((candD.isStatic || candD.isProfiled) &&
+            bOps - specOpCount >= 4 &&
+            specOpCount <= Math.floor(bOps * 0.85)));
       if (ptrGuards !== null && worthwhileD) {
         const guards: GuardSpec[] = [
           { kind: 'RegEq', slot: LocalSlot.D, expectedValue: candD.value },
@@ -1818,6 +1978,7 @@ export function compileRegion(
             spec.optimizedIr,
             wrapGuardedRegion(guards, fastStructured, bFallback, hoistGuards),
             guards,
+            spec.wasCapped,
           );
         }
       }
@@ -1870,6 +2031,7 @@ export function compileRegion(
         forceLiveEntryA: bFallback.needsEntryA,
         forceLiveEntryD: bFallback.needsEntryD,
         allowLoopContinuations: false,
+        coldStaticIds,
       });
       const fastStructured = structureRegion(spec.optimizedIr);
       if (fastStructured.body.kind === 'DispatchLoop') {
@@ -1893,6 +2055,7 @@ export function compileRegion(
           spec.optimizedIr,
           wrapGuardedRegion(ptrGuards, fastStructured, bFallback, hoistGuards),
           ptrGuards,
+          spec.wasCapped,
         );
       }
       return null;
@@ -1931,5 +2094,11 @@ export function compileRegion(
       fallbackStructured = structureRegion(baseline.optimizedIr);
     }
   }
-  return finishResult(baseline.plan, baseline.optimizedIr, fallbackStructured, []);
+  return finishResult(
+    baseline.plan,
+    baseline.optimizedIr,
+    fallbackStructured,
+    [],
+    baseline.wasCapped,
+  );
 }
