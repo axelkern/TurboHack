@@ -45,6 +45,11 @@ import { compileRegion } from '../pipeline.js';
 import { compileProfileKey, makeCompileProfile, type CompileProfile } from '../profile.js';
 import {
   analyzeHotProfileCounters,
+  BRANCH_PROFILE_MIN_IF_HITS,
+  BRANCH_PROFILE_MIN_SAMPLES,
+  BRANCH_PROFILE_SAMPLES,
+  COLD_EXIT_CHECK_THRESHOLD,
+  COLD_EXIT_HOT_WINDOW_CYCLES,
   collectHotProfileIfTargets,
   computeExactSafetyMargin,
   countPlanInstrs,
@@ -68,7 +73,10 @@ import {
   PIC_MIN_TARGET_HITS,
   PIC_MIN_TOTAL_HITS,
   ProfileSlotAllocator,
+  TINY_ROM_PROFILE_HARVEST_CYCLES,
   type BranchIfArmSpec,
+  type ColdExitMonitorAllocation,
+  type ColdExitMonitorConfig,
   type HotProfileAllocation,
   type HotProfileEmitConfig,
   type IndirectProfileBucket,
@@ -104,6 +112,8 @@ interface ProfileCache {
   readonly hotProfileState: Uint8Array;
   readonly hotProfileAllocs: Map<number, HotProfileAllocation>;
   readonly coldBranchPcs: Map<number, readonly number[]>;
+  readonly coldExitMonitors: Map<number, ColdExitMonitorAllocation>;
+  readonly blacklistedColdPcs: Map<number, Set<number>>;
   readonly profiledEntryD: Map<number, number>;
   readonly profileSlots: ProfileSlotAllocator;
   readonly branchProfileCounters: Int32Array;
@@ -137,6 +147,7 @@ export class JsJitRuntime {
   guardRecompileCount = 0;
   picRecompileCount = 0;
   branchProfileRecompileCount = 0;
+  coldExitUnsplitCount = 0;
   entryDProfileRecompileCount = 0;
 
   /**
@@ -215,6 +226,7 @@ export class JsJitRuntime {
     this.guardRecompileCount = 0;
     this.picRecompileCount = 0;
     this.branchProfileRecompileCount = 0;
+    this.coldExitUnsplitCount = 0;
     this.entryDProfileRecompileCount = 0;
     this.analysis = analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
@@ -435,7 +447,10 @@ export class JsJitRuntime {
             this.cpu.syncKeyboardRegister();
             return { cyclesExecuted: totalExecuted, fault };
           }
-          this.handleRuntimeExit(cache, pc, exitCode);
+          const currentCycle =
+            this.jitCyclesExecuted +
+            BigInt(pendingCycles + (sliceBudget - (state[StateIndex.BUDGET] ?? 0)));
+          this.handleRuntimeExit(cache, pc, exitCode, currentCycle);
         }
 
         const leftover = state[StateIndex.BUDGET] ?? 0;
@@ -443,11 +458,23 @@ export class JsJitRuntime {
         pendingCycles += chunkRan;
         remainingTotal -= chunkRan;
         sliceBudget = leftover;
-        if (
-          !cache.hotProfilesFlushed &&
-          this.jitCyclesExecuted + BigInt(pendingCycles) >= 2_000_000n
-        ) {
-          this.flushActiveHotProfiles(cache);
+        const totalCyclesNow = this.jitCyclesExecuted + BigInt(pendingCycles);
+        if (cache.hotProfileAllocs.size > 0 && !cache.hotProfilesFlushed) {
+          if (totalCyclesNow >= 2_000_000n) {
+            this.flushActiveHotProfiles(cache, totalCyclesNow);
+          } else if (
+            cache.compiledRegions < 8 &&
+            totalCyclesNow >= BigInt(TINY_ROM_PROFILE_HARVEST_CYCLES)
+          ) {
+            for (const alloc of cache.hotProfileAllocs.values()) {
+              if (
+                (cache.branchProfileCounters[alloc.baseSlot] ?? 0) >= BRANCH_PROFILE_MIN_IF_HITS
+              ) {
+                this.flushActiveHotProfiles(cache, totalCyclesNow);
+                break;
+              }
+            }
+          }
         }
         if (remainingTotal <= 0) {
           break;
@@ -500,13 +527,21 @@ export class JsJitRuntime {
     return ran;
   }
 
-  private handleRuntimeExit(cache: ProfileCache, pc: number, exitCode: number): void {
-    if (exitCode === BlockExitCode.BRANCH_PROFILE) {
-      this.finishHotProfile(cache, pc);
+  private handleRuntimeExit(
+    cache: ProfileCache,
+    pc: number,
+    exitCode: number,
+    currentCycle: bigint,
+  ): void {
+    if (exitCode === BlockExitCode.COLD_EXIT_CHECK) {
+      const targetPc = (this.state[StateIndex.PC] ?? 0) & 0x7fff;
+      this.handleColdExitCheck(cache, pc, targetPc, currentCycle);
+    } else if (exitCode === BlockExitCode.BRANCH_PROFILE) {
+      this.finishHotProfile(cache, pc, currentCycle);
     } else if (exitCode === BlockExitCode.INDIRECT_PROFILE) {
       this.recordIndirectSample(cache, pc, (this.state[StateIndex.PC] ?? 0) & 0x7fff);
     } else if (exitCode === BlockExitCode.GUARD_FALLBACK) {
-      this.handleGuardFallback(cache, pc, (this.state[StateIndex.BUDGET] ?? 0) <= 0);
+      this.handleGuardFallback(cache, pc, (this.state[StateIndex.BUDGET] ?? 0) <= 0, currentCycle);
     } else if (exitCode === BlockExitCode.COMPILE_MISS) {
       this.compileEntry(
         cache,
@@ -541,6 +576,8 @@ export class JsJitRuntime {
         hotProfileState: new Uint8Array(MAX_ROM_WORDS),
         hotProfileAllocs: new Map<number, HotProfileAllocation>(),
         coldBranchPcs: new Map<number, readonly number[]>(),
+        coldExitMonitors: new Map<number, ColdExitMonitorAllocation>(),
+        blacklistedColdPcs: new Map<number, Set<number>>(),
         profiledEntryD: new Map<number, number>(),
         profileSlots: new ProfileSlotAllocator(BRANCH_PROFILE_INT32_LEN),
         branchProfileCounters: new Int32Array(BRANCH_PROFILE_INT32_LEN),
@@ -755,6 +792,46 @@ export class JsJitRuntime {
     cache.profileSlots.free(alloc.baseSlot, alloc.slotCount);
   }
 
+  private releaseColdExitMonitor(cache: ProfileCache, entryPc: number): void {
+    const mon = cache.coldExitMonitors.get(entryPc);
+    if (!mon) return;
+    cache.coldExitMonitors.delete(entryPc);
+    cache.profileSlots.free(mon.baseSlot, mon.slotCount);
+  }
+
+  private attachColdExitMonitor(
+    cache: ProfileCache,
+    entryPc: number,
+    coldPcs: readonly number[] | undefined,
+    currentCycle: bigint,
+  ): ColdExitMonitorConfig | undefined {
+    this.releaseColdExitMonitor(cache, entryPc);
+    if (!coldPcs || coldPcs.length === 0) {
+      return undefined;
+    }
+    const baseSlot = cache.profileSlots.allocate(coldPcs.length, cache.branchProfileCounters);
+    if (baseSlot < 0) {
+      return undefined;
+    }
+    const targetToSlot = new Map<number, number>();
+    const lastCheckCycle = new Map<number, bigint>();
+    for (let i = 0; i < coldPcs.length; i++) {
+      const targetPc = (coldPcs[i] ?? 0) & 0x7fff;
+      targetToSlot.set(targetPc, baseSlot + i);
+      lastCheckCycle.set(targetPc, currentCycle);
+    }
+    cache.coldExitMonitors.set(entryPc, {
+      baseSlot,
+      slotCount: coldPcs.length,
+      targetToSlot,
+      lastCheckCycle,
+    });
+    return {
+      coldTargetSlots: targetToSlot,
+      checkThreshold: COLD_EXIT_CHECK_THRESHOLD,
+    };
+  }
+
   private reemitStrippedHotProfile(
     cache: ProfileCache,
     pc: number,
@@ -792,24 +869,18 @@ export class JsJitRuntime {
     cache.blocks[pc] = emitted.fn;
   }
 
-  private flushActiveHotProfiles(cache: ProfileCache): void {
-    cache.hotProfilesFlushed = true;
-    if (cache.hotProfileAllocs.size === 0) return;
-    for (const pc of Array.from(cache.hotProfileAllocs.keys())) {
-      const alloc = cache.hotProfileAllocs.get(pc);
+  private harvestHotProfile(
+    cache: ProfileCache,
+    pc: number,
+    alloc: HotProfileAllocation,
+    liveA: number | undefined,
+    liveD: number | undefined,
+    currentCycle: bigint,
+  ): void {
+    const entryHits = cache.branchProfileCounters[alloc.baseSlot] ?? 0;
+    if (entryHits < BRANCH_PROFILE_MIN_SAMPLES) {
       this.releaseHotProfileSlot(cache, pc);
-      cache.hotProfileState[pc] = HotProfileState.DONE;
-      if (alloc) {
-        this.reemitStrippedHotProfile(cache, pc, alloc);
-      }
-    }
-  }
-
-  private finishHotProfile(cache: ProfileCache, entryPc: number): void {
-    const pc = entryPc & 0x7fff;
-    const alloc = cache.hotProfileAllocs.get(pc);
-    cache.hotProfileState[pc] = HotProfileState.DONE;
-    if (!alloc) {
+      this.reemitStrippedHotProfile(cache, pc, alloc);
       return;
     }
 
@@ -817,53 +888,76 @@ export class JsJitRuntime {
       cache.branchProfileCounters,
       alloc,
     );
+    const blacklist = cache.blacklistedColdPcs.get(pc);
+    const filteredCold = coldBranchPcs.filter(
+      (cp) => cache.blocks[cp] === compileMissStub && !blacklist?.has(cp),
+    );
     this.releaseHotProfileSlot(cache, pc);
 
     const disabledMask = cache.disabledRegEqMask[pc] ?? 0;
     const tryEntryD = profiledEntryD !== null && (disabledMask & 2) === 0;
-    if (coldBranchPcs.length === 0 && !tryEntryD) {
+    if (filteredCold.length === 0 && !tryEntryD) {
       this.reemitStrippedHotProfile(cache, pc, alloc);
       return;
     }
 
-    const liveA = this.state[StateIndex.A] ?? 0;
-    const liveD = this.state[StateIndex.D] ?? 0;
+    const existingCold = cache.coldBranchPcs.get(pc);
     const effectiveEntryD = tryEntryD ? profiledEntryD : cache.profiledEntryD.get(pc);
     let res = this.reinstallRegion(cache, pc, {
       liveRam: this.views.ram,
-      liveA,
-      liveD,
+      ...(liveA !== undefined ? { liveA } : {}),
+      ...(liveD !== undefined ? { liveD } : {}),
       allowIndirectProfile: false,
       allowHotProfile: false,
-      excludedPcs: coldBranchPcs.length > 0 ? coldBranchPcs : cache.coldBranchPcs.get(pc),
+      excludedPcs: filteredCold.length > 0 ? filteredCold : existingCold,
       profiledEntryD: effectiveEntryD,
+      currentCycle,
     });
 
     let appliedCold = false;
-    if (coldBranchPcs.length > 0 && res) {
+    if (filteredCold.length > 0 && res) {
       const splitOps = countStructuredOps(res.structured.body);
       const worthwhile = isColdBranchSplitWorthwhile(
         alloc.origOps,
         alloc.origGuards,
         alloc.origHasLoop,
+        alloc.origWasCapped,
         splitOps,
         res.guards.length,
         res.structured.hasLoop,
+        res.wasCapped,
       );
       if (worthwhile) {
-        cache.coldBranchPcs.set(pc, coldBranchPcs);
+        cache.coldBranchPcs.set(pc, filteredCold);
         this.branchProfileRecompileCount++;
         appliedCold = true;
+        // Re-emit with cold-exit monitor attached strictly on the split cold exits.
+        this.reinstallRegion(cache, pc, {
+          liveRam: this.views.ram,
+          ...(liveA !== undefined ? { liveA } : {}),
+          ...(liveD !== undefined ? { liveD } : {}),
+          allowIndirectProfile: false,
+          allowHotProfile: false,
+          excludedPcs: filteredCold,
+          profiledEntryD: effectiveEntryD,
+          currentCycle,
+        });
       } else {
-        cache.coldBranchPcs.delete(pc);
+        if (existingCold) {
+          cache.coldBranchPcs.set(pc, existingCold);
+        } else {
+          cache.coldBranchPcs.delete(pc);
+        }
         if (tryEntryD) {
           res = this.reinstallRegion(cache, pc, {
             liveRam: this.views.ram,
-            liveA,
-            liveD,
+            ...(liveA !== undefined ? { liveA } : {}),
+            ...(liveD !== undefined ? { liveD } : {}),
             allowIndirectProfile: false,
             allowHotProfile: false,
+            excludedPcs: existingCold,
             profiledEntryD: effectiveEntryD,
+            currentCycle,
           });
         }
       }
@@ -885,6 +979,83 @@ export class JsJitRuntime {
     }
   }
 
+  private flushActiveHotProfiles(cache: ProfileCache, currentCycle: bigint): void {
+    cache.hotProfilesFlushed = true;
+    if (cache.hotProfileAllocs.size === 0) return;
+    for (const pc of Array.from(cache.hotProfileAllocs.keys())) {
+      const alloc = cache.hotProfileAllocs.get(pc);
+      cache.hotProfileState[pc] = HotProfileState.DONE;
+      if (alloc) {
+        this.harvestHotProfile(cache, pc, alloc, alloc.origLiveA, alloc.origLiveD, currentCycle);
+      }
+    }
+  }
+
+  private finishHotProfile(cache: ProfileCache, entryPc: number, currentCycle: bigint): void {
+    const pc = entryPc & 0x7fff;
+    const alloc = cache.hotProfileAllocs.get(pc);
+    cache.hotProfileState[pc] = HotProfileState.DONE;
+    if (!alloc) {
+      return;
+    }
+    this.harvestHotProfile(
+      cache,
+      pc,
+      alloc,
+      alloc.origLiveA ?? this.state[StateIndex.A],
+      alloc.origLiveD ?? this.state[StateIndex.D],
+      currentCycle,
+    );
+  }
+
+  private handleColdExitCheck(
+    cache: ProfileCache,
+    sourcePc: number,
+    coldPc: number,
+    currentCycle: bigint,
+  ): void {
+    const pc = sourcePc & 0x7fff;
+    const targetPc = coldPc & 0x7fff;
+    const mon = cache.coldExitMonitors.get(pc);
+    const slot = mon?.targetToSlot.get(targetPc);
+    if (!mon || slot === undefined) {
+      return;
+    }
+    const prevCycle = mon.lastCheckCycle.get(targetPc) ?? currentCycle;
+    const elapsed = currentCycle - prevCycle;
+    if (elapsed > BigInt(COLD_EXIT_HOT_WINDOW_CYCLES)) {
+      cache.branchProfileCounters[slot] = 0;
+      mon.lastCheckCycle.set(targetPc, currentCycle);
+      return;
+    }
+
+    let blacklist = cache.blacklistedColdPcs.get(pc);
+    if (!blacklist) {
+      blacklist = new Set<number>();
+      cache.blacklistedColdPcs.set(pc, blacklist);
+    }
+    blacklist.add(targetPc);
+
+    const existingCold = cache.coldBranchPcs.get(pc);
+    if (existingCold) {
+      const remaining = existingCold.filter((cp) => cp !== targetPc);
+      if (remaining.length > 0) {
+        cache.coldBranchPcs.set(pc, remaining);
+      } else {
+        cache.coldBranchPcs.delete(pc);
+      }
+    }
+
+    this.releaseColdExitMonitor(cache, pc);
+    this.coldExitUnsplitCount++;
+    this.reinstallRegion(cache, pc, {
+      liveRam: this.views.ram,
+      allowIndirectProfile: false,
+      allowHotProfile: false,
+      currentCycle,
+    });
+  }
+
   private reinstallRegion(
     cache: ProfileCache,
     entryPc: number,
@@ -902,27 +1073,37 @@ export class JsJitRuntime {
       readonly profiledEntryD?: number;
       readonly skipStaticGuardEq?: boolean;
       readonly reportGuardFallback?: boolean;
+      readonly currentCycle?: bigint;
     },
   ): {
     readonly structured: ReturnType<typeof compileRegion>['structured'];
     readonly guards: ReturnType<typeof compileRegion>['guards'];
+    readonly wasCapped: boolean;
   } | null {
     const analysis = this.analysis;
     if (!analysis) return null;
     this.releaseHotProfileSlot(cache, entryPc);
     const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+    const effectiveCold = options.excludedPcs ?? cache.coldBranchPcs.get(entryPc);
+    const coldExitMonitor = this.attachColdExitMonitor(
+      cache,
+      entryPc,
+      effectiveCold,
+      options.currentCycle ?? this.jitCyclesExecuted,
+    );
     const effectiveOpts = {
       ...options,
       ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
       ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
-      excludedPcs: options.excludedPcs ?? cache.coldBranchPcs.get(entryPc),
+      excludedPcs: effectiveCold,
       profiledEntryD:
         (disabledMask & 2) === 0
           ? (options.profiledEntryD ?? cache.profiledEntryD.get(entryPc))
           : undefined,
+      coldExitMonitor,
     };
     const t0 = performance.now();
-    const { structured, guards, emitted } = this.compileWithSafetyFallback(
+    const { structured, guards, emitted, wasCapped } = this.compileWithSafetyFallback(
       cache,
       analysis,
       entryPc,
@@ -944,13 +1125,14 @@ export class JsJitRuntime {
       }
     }
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = cache.compiledWords;
-    return { structured, guards };
+    return { structured, guards, wasCapped };
   }
 
   private handleGuardFallback(
     cache: ProfileCache,
     entryPc: number,
     exhaustedBudgetInFallback: boolean,
+    currentCycle = this.jitCyclesExecuted,
   ): void {
     const analysis = this.analysis;
     if (!analysis || !cache.profile.speculativeGuards) {
@@ -1006,6 +1188,7 @@ export class JsJitRuntime {
       this.releaseHotProfileSlot(cache, entryPc);
       const isFinalAttempt = recompiles + 1 >= MAX_GUARD_RECOMPILES;
       const t0 = performance.now();
+      const coldExitMonitor = this.attachColdExitMonitor(cache, entryPc, coldPcs, currentCycle);
       rangeRecompiled = this.compileWithSafetyFallback(cache, analysis, entryPc, cache.profile, {
         liveRam: this.views.ram,
         ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
@@ -1016,6 +1199,7 @@ export class JsJitRuntime {
         allowIndirectProfile: false,
         allowHotProfile: false,
         reportGuardFallback: !isFinalAttempt,
+        coldExitMonitor,
       });
       this.totalCompileTimeMs += performance.now() - t0;
 
@@ -1110,8 +1294,12 @@ export class JsJitRuntime {
     // and silence future GUARD_FALLBACK returns so hot dispatch loops stay on exit code 0.
     cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
     if (rangeRecompiled) {
+      const coldExitMonitor = this.attachColdExitMonitor(cache, entryPc, coldPcs, currentCycle);
       const silent = emitJsRegion(rangeRecompiled.structured, analysis, cache.profile, {
         reportGuardFallback: false,
+        ...(coldExitMonitor
+          ? { coldExitMonitor, branchProfileCounters: cache.branchProfileCounters }
+          : {}),
       });
       cache.blocks[entryPc] = silent.fn;
     } else {
@@ -1119,6 +1307,7 @@ export class JsJitRuntime {
         liveRam: this.views.ram,
         allowIndirectProfile: false,
         reportGuardFallback: false,
+        currentCycle,
       });
     }
   }
@@ -1142,12 +1331,14 @@ export class JsJitRuntime {
       readonly profiledEntryD?: number;
       readonly skipStaticGuardEq?: boolean;
       readonly reportGuardFallback?: boolean;
+      readonly coldExitMonitor?: ColdExitMonitorConfig;
     },
   ): {
     readonly structured: ReturnType<typeof compileRegion>['structured'];
     readonly guards: ReturnType<typeof compileRegion>['guards'];
     readonly emitted: ReturnType<typeof emitJsRegion>;
     readonly profilingIndirect: boolean;
+    readonly wasCapped: boolean;
     readonly hotProfileAlloc?: HotProfileAllocation;
   } {
     const compileOnce = (
@@ -1160,6 +1351,7 @@ export class JsJitRuntime {
       readonly guards: ReturnType<typeof compileRegion>['guards'];
       readonly emitted: ReturnType<typeof emitJsRegion>;
       readonly profilingIndirect: boolean;
+      readonly wasCapped: boolean;
       readonly hotProfileAlloc?: HotProfileAllocation;
     } => {
       const { plan, structured, guards, wasCapped, entryDUseKind } = compileRegion(
@@ -1249,7 +1441,12 @@ export class JsJitRuntime {
                 elseSlot,
               });
             }
-            hotProfile = { entryCountSlot, entryDSlot, ifArmSlots };
+            hotProfile = {
+              entryCountSlot,
+              entryDSlot,
+              ifArmSlots,
+              sampleLimit: wantEntryD ? BRANCH_PROFILE_SAMPLES : 0,
+            };
             hotProfileAlloc = {
               baseSlot,
               slotCount,
@@ -1258,6 +1455,9 @@ export class JsJitRuntime {
               origOps: countStructuredOps(structured.body),
               origGuards: guards.length,
               origHasLoop: structured.hasLoop,
+              origWasCapped: wasCapped,
+              ...(options?.liveA !== undefined ? { origLiveA: options.liveA } : {}),
+              ...(options?.liveD !== undefined ? { origLiveD: options.liveD } : {}),
               origStructured: structured,
               origReportGuardFallback: options?.reportGuardFallback !== false,
             };
@@ -1267,17 +1467,22 @@ export class JsJitRuntime {
 
       const isWarnMode = activeProfile.illegalAccessMode === IllegalAccessMode.WARN;
       const pluginsEnabled = activeProfile.pluginsEnabled;
+      const coldExitMonitor = options?.coldExitMonitor;
       const emitOpts: JsEmitOptions | undefined =
         profilingIndirect ||
         options?.reportGuardFallback === false ||
         isWarnMode ||
         pluginsEnabled ||
-        hotProfile !== undefined
+        hotProfile !== undefined ||
+        coldExitMonitor !== undefined
           ? {
               ...(profilingIndirect ? { profileIndirectExits: true } : {}),
               ...(options?.reportGuardFallback === false ? { reportGuardFallback: false } : {}),
               ...(hotProfile
                 ? { hotProfile, branchProfileCounters: cache.branchProfileCounters }
+                : {}),
+              ...(coldExitMonitor
+                ? { coldExitMonitor, branchProfileCounters: cache.branchProfileCounters }
                 : {}),
               ...(isWarnMode
                 ? {
@@ -1302,6 +1507,7 @@ export class JsJitRuntime {
         guards,
         emitted,
         profilingIndirect,
+        wasCapped,
         ...(hotProfileAlloc ? { hotProfileAlloc } : {}),
       };
     };

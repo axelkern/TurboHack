@@ -8,7 +8,10 @@
  * MAX_PROFILE_CANDIDATE_INSTRS, MAX_PROFILE_CANDIDATE_PREDS, BRANCH_PROFILE_SAMPLES,
  * BRANCH_PROFILE_MIN_SAMPLES, BRANCH_PROFILE_MIN_IF_HITS, BRANCH_PROFILE_MIN_ARM_OPS,
  * ENTRY_D_BOYER_MOORE_MIN_NET, MAX_BRANCH_PROFILE_IFS, MAX_ENTRY_D_PROFILE_PREDS,
+ * TINY_ROM_PROFILE_HARVEST_CYCLES, COLD_EXIT_CHECK_THRESHOLD, COLD_EXIT_HOT_WINDOW_CYCLES,
+ * RETIRED_COLD_EXIT_COUNTER,
  * IndirectState, HotProfileState, IndirectProfileBucket, BranchIfArmSpec, HotProfileEmitConfig,
+ * ColdExitMonitorConfig, ColdExitMonitorAllocation,
  * HotProfileAllocation, HotProfileAnalysis, ProfileSlotAllocator, formatRangeGuardSignature(),
  * hasSwitchPcNode(), hasProfileableIndirectExit(), countPlanInstrs(), countStructuredOps(),
  * isColdBranchSplitWorthwhile(), collectHotProfileIfTargets(), analyzeHotProfileCounters().
@@ -68,6 +71,14 @@ export const ENTRY_D_BOYER_MOORE_MIN_NET = 104;
 export const MAX_BRANCH_PROFILE_IFS = 12;
 /** Maximum static predecessors allowed for runtime entry-`D` profiling. */
 export const MAX_ENTRY_D_PROFILE_PREDS = 16;
+/** Minimum cycles before tiny-ROM (`< 8` hot regions) profile harvesting runs. */
+export const TINY_ROM_PROFILE_HARVEST_CYCLES = 8_192;
+/** Cold-exit hit count triggering a host rate check. */
+export const COLD_EXIT_CHECK_THRESHOLD = 64;
+/** Elapsed guest cycles window below which `COLD_EXIT_CHECK_THRESHOLD` hits trigger un-split. */
+export const COLD_EXIT_HOT_WINDOW_CYCLES = 200_000;
+/** Sentinel counter value preventing retired direct-call slots from re-triggering checks. */
+export const RETIRED_COLD_EXIT_COUNTER = -0x3fffffff;
 
 /** Lifecycle state for indirect-exit polymorphic inline cache (PIC) specialization. */
 export const IndirectState = {
@@ -109,6 +120,22 @@ export interface HotProfileEmitConfig {
     StructuredNode,
     { readonly thenSlot: number; readonly elseSlot: number }
   >;
+  /** Optional entry sample limit; `0` accumulates silently without exiting mid-wave. */
+  readonly sampleLimit?: number;
+}
+
+/** Emitter-facing cold-exit counter mapping emitted strictly on split cold exits. */
+export interface ColdExitMonitorConfig {
+  readonly coldTargetSlots: ReadonlyMap<number, number>;
+  readonly checkThreshold: number;
+}
+
+/** Runtime-retained metadata for an active cold-exit rate monitor. */
+export interface ColdExitMonitorAllocation {
+  readonly baseSlot: number;
+  readonly slotCount: number;
+  readonly targetToSlot: ReadonlyMap<number, number>;
+  readonly lastCheckCycle: Map<number, bigint>;
 }
 
 /** Runtime-retained profiling allocation metadata (released once profiling ends). */
@@ -120,6 +147,9 @@ export interface HotProfileAllocation {
   readonly origOps: number;
   readonly origGuards: number;
   readonly origHasLoop: boolean;
+  readonly origWasCapped: boolean;
+  readonly origLiveA?: number;
+  readonly origLiveD?: number;
   readonly origStructured?: StructuredRegion;
   readonly origReportGuardFallback?: boolean;
 }
@@ -310,16 +340,19 @@ export function countStructuredOps(node: StructuredNode): number {
 }
 
 /**
- * Profitability gate verifying a cold-branch split closes a loop, unlocks new guards, or cuts
- * substantial dead code (`>= 20` ops and `>= 22%`) without losing existing guards or loops.
+ * Strict structural-unlock profitability gate: accepts a cold-branch split only if it preserves
+ * all existing guards and loops AND either closes a new loop, strictly increases pointer guards,
+ * or uncovers an uncapped region (`wasCapped: true -> false`) with `>= 20` ops & `>= 22%` cut.
  */
 export function isColdBranchSplitWorthwhile(
   origOps: number,
   origGuards: number,
   origHasLoop: boolean,
+  origWasCapped: boolean,
   splitOps: number,
   splitGuards: number,
   splitHasLoop: boolean,
+  splitWasCapped: boolean,
 ): boolean {
   if (splitGuards < origGuards || (origHasLoop && !splitHasLoop)) {
     return false;
@@ -330,7 +363,12 @@ export function isColdBranchSplitWorthwhile(
   if (splitGuards > origGuards) {
     return true;
   }
-  return origOps - splitOps >= 20 && splitOps <= Math.floor(origOps * 0.78);
+  return (
+    origWasCapped &&
+    !splitWasCapped &&
+    origOps - splitOps >= 20 &&
+    splitOps <= Math.floor(origOps * 0.78)
+  );
 }
 
 /** Candidate `If` node extracted for inline branch-bias counter instrumentation. */

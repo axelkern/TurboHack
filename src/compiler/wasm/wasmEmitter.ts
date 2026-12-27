@@ -30,7 +30,11 @@ import { MMIO_UNMAPPED, MmioWriteResult } from '../../engine/plugins/types.js';
 import { HACK_KBD_ADDR, HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/hack/isa.js';
 import { LocalSlot, type BranchCond, type ExitTarget, type ValId } from '../ir/ssaIr.js';
 import type { CompileProfile } from '../profile.js';
-import { BRANCH_PROFILE_SAMPLES, type HotProfileEmitConfig } from '../runtimeUtils.js';
+import {
+  BRANCH_PROFILE_SAMPLES,
+  type ColdExitMonitorConfig,
+  type HotProfileEmitConfig,
+} from '../runtimeUtils.js';
 import type {
   ColdExitValues,
   StructuredNode,
@@ -64,6 +68,7 @@ export const WasmExitTag = {
   CHAIN: 5,
   FAULT: 6,
   BRANCH_PROFILE: 7,
+  COLD_EXIT_CHECK: 8,
 } as const;
 export type WasmExitTagValue = (typeof WasmExitTag)[keyof typeof WasmExitTag];
 
@@ -72,6 +77,7 @@ export interface WasmEmitOptions {
   readonly profileIndirectExits?: boolean;
   readonly reportGuardFallback?: boolean;
   readonly hotProfile?: HotProfileEmitConfig;
+  readonly coldExitMonitor?: ColdExitMonitorConfig;
 }
 
 /** One region entry compiled into a batched multi-region WASM module. */
@@ -619,6 +625,7 @@ function emitRegionBody(
   const profileIndirectExits = emitOptions?.profileIndirectExits === true;
   const reportGuardFallback = emitOptions?.reportGuardFallback !== false;
   const hotProfile = emitOptions?.hotProfile;
+  const coldExitMonitor = emitOptions?.coldExitMonitor;
   const scan = collectWasmTreeAnalysis(structured.body, profile);
   // Disable single-budget inlining in STOP mode so LOCAL_BUDGET stays exact at faulting ops.
   const inlineSingleBudget =
@@ -937,6 +944,31 @@ function emitRegionBody(
         emitStoreSourcePc();
         emitTaggedReturn(WasmExitTag.GUARD_FALLBACK, nextPc, -1, cold, budgetLocal);
         return;
+      }
+
+      const coldMonitorSlot = !inGuardFallback
+        ? coldExitMonitor?.coldTargetSlots.get(nextPc)
+        : undefined;
+      if (coldMonitorSlot !== undefined && coldExitMonitor) {
+        const monLocal = allocLocal();
+        const byteOff = BRANCH_PROFILE_OFFSET + coldMonitorSlot * 4;
+        code.i32Const(0);
+        code.i32Const(0);
+        code.i32Load(byteOff);
+        code.i32Const(1);
+        code.op(WasmOp.I32_ADD);
+        code.localTee(monLocal);
+        code.i32Store(byteOff);
+        code.localGet(monLocal);
+        code.i32Const(coldExitMonitor.checkThreshold);
+        code.op(WasmOp.I32_GE_S);
+        code.ifVoid();
+        pushFrame({ kind: 'if' });
+        emitStoreSourcePc();
+        // Never elide A or D on COLD_EXIT_CHECK: host resumes at nextPc with exact A, D, budget.
+        emitTaggedReturn(WasmExitTag.COLD_EXIT_CHECK, nextPc, -1, cold, budgetLocal);
+        popFrame();
+        code.end();
       }
 
       const canElideDeadRegs =
@@ -2921,25 +2953,35 @@ function emitRegionBody(
   if (hotProfile) {
     const pLocal = allocLocal();
     const countOff = BRANCH_PROFILE_OFFSET + hotProfile.entryCountSlot * 4;
-    code.i32Const(0);
-    code.i32Load(countOff);
-    code.localTee(pLocal);
-    code.i32Const(BRANCH_PROFILE_SAMPLES);
-    code.op(WasmOp.I32_GE_S);
-    code.ifVoid();
-    emitStoreSourcePc();
-    code.i32Const((WasmExitTag.BRANCH_PROFILE << 16) | (entryPc & 0x7fff));
-    code.localGet(LOCAL_A);
-    code.localGet(LOCAL_D);
-    code.localGet(LOCAL_BUDGET);
-    code.ret();
-    code.end();
+    const sampleLimit = hotProfile.sampleLimit ?? BRANCH_PROFILE_SAMPLES;
+    if (sampleLimit > 0) {
+      code.i32Const(0);
+      code.i32Load(countOff);
+      code.localTee(pLocal);
+      code.i32Const(sampleLimit);
+      code.op(WasmOp.I32_GE_S);
+      code.ifVoid();
+      emitStoreSourcePc();
+      code.i32Const((WasmExitTag.BRANCH_PROFILE << 16) | (entryPc & 0x7fff));
+      code.localGet(LOCAL_A);
+      code.localGet(LOCAL_D);
+      code.localGet(LOCAL_BUDGET);
+      code.ret();
+      code.end();
 
-    code.i32Const(0);
-    code.localGet(pLocal);
-    code.i32Const(1);
-    code.op(WasmOp.I32_ADD);
-    code.i32Store(countOff);
+      code.i32Const(0);
+      code.localGet(pLocal);
+      code.i32Const(1);
+      code.op(WasmOp.I32_ADD);
+      code.i32Store(countOff);
+    } else {
+      code.i32Const(0);
+      code.i32Const(0);
+      code.i32Load(countOff);
+      code.i32Const(1);
+      code.op(WasmOp.I32_ADD);
+      code.i32Store(countOff);
+    }
 
     if (hotProfile.entryDSlot >= 0) {
       const candOff = BRANCH_PROFILE_OFFSET + hotProfile.entryDSlot * 4;

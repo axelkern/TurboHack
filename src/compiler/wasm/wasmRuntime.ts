@@ -48,6 +48,11 @@ import { compileRegion } from '../pipeline.js';
 import { compileProfileKey, makeCompileProfile, type CompileProfile } from '../profile.js';
 import {
   analyzeHotProfileCounters,
+  BRANCH_PROFILE_MIN_IF_HITS,
+  BRANCH_PROFILE_MIN_SAMPLES,
+  BRANCH_PROFILE_SAMPLES,
+  COLD_EXIT_CHECK_THRESHOLD,
+  COLD_EXIT_HOT_WINDOW_CYCLES,
   collectHotProfileIfTargets,
   computeExactSafetyMargin,
   countPlanInstrs,
@@ -70,7 +75,11 @@ import {
   PIC_MIN_TARGET_HITS,
   PIC_MIN_TOTAL_HITS,
   ProfileSlotAllocator,
+  RETIRED_COLD_EXIT_COUNTER,
+  TINY_ROM_PROFILE_HARVEST_CYCLES,
   type BranchIfArmSpec,
+  type ColdExitMonitorAllocation,
+  type ColdExitMonitorConfig,
   type HotProfileAllocation,
   type HotProfileEmitConfig,
   type IndirectProfileBucket,
@@ -179,6 +188,9 @@ interface WasmProfileCache {
   readonly hotProfileState: Uint8Array;
   readonly hotProfileAllocs: Map<number, HotProfileAllocation>;
   readonly coldBranchPcs: Map<number, readonly number[]>;
+  readonly coldExitMonitors: Map<number, ColdExitMonitorAllocation>;
+  readonly blacklistedColdPcs: Map<number, Set<number>>;
+  readonly retiredColdExitSlots: { readonly baseSlot: number; readonly slotCount: number }[];
   readonly profiledEntryD: Map<number, number>;
   readonly profileSlots: ProfileSlotAllocator;
   readonly hotItems: Map<number, WasmRegionBatchItem>;
@@ -200,6 +212,7 @@ interface CompiledCandidate {
   readonly guards: ReturnType<typeof compileRegion>['guards'];
   readonly emitOptions?: WasmEmitOptions;
   readonly profilingIndirect: boolean;
+  readonly wasCapped: boolean;
   readonly hotProfileAlloc?: HotProfileAllocation;
 }
 
@@ -234,6 +247,7 @@ export class WasmJitRuntime {
   guardRecompileCount = 0;
   picRecompileCount = 0;
   branchProfileRecompileCount = 0;
+  coldExitUnsplitCount = 0;
   entryDProfileRecompileCount = 0;
   hotRelinkCount = 0;
   deltaBatchLinkCount = 0;
@@ -329,6 +343,7 @@ export class WasmJitRuntime {
     this.guardRecompileCount = 0;
     this.picRecompileCount = 0;
     this.branchProfileRecompileCount = 0;
+    this.coldExitUnsplitCount = 0;
     this.entryDProfileRecompileCount = 0;
     this.hotRelinkCount = 0;
     this.deltaBatchLinkCount = 0;
@@ -601,12 +616,20 @@ export class WasmJitRuntime {
           }
           const sourcePc = (scratch[SCRATCH_SOURCE_PC] ?? 0) & 0x7fff;
           pc = nextPc;
-          if (tag === WasmExitTag.BRANCH_PROFILE) {
-            this.finishHotProfile(cache, sourcePc, a, d);
+          if (tag === WasmExitTag.COLD_EXIT_CHECK) {
+            const currentCycle =
+              this.jitCyclesExecuted + BigInt(pendingCycles + (sliceBudget - remBudget));
+            this.handleColdExitCheck(cache, sourcePc, nextPc, currentCycle);
+          } else if (tag === WasmExitTag.BRANCH_PROFILE) {
+            const currentCycle =
+              this.jitCyclesExecuted + BigInt(pendingCycles + (sliceBudget - remBudget));
+            this.finishHotProfile(cache, sourcePc, a, d, currentCycle);
           } else if (tag === WasmExitTag.INDIRECT_PROFILE) {
             this.recordIndirectSample(cache, sourcePc, nextPc);
           } else if (tag === WasmExitTag.GUARD_FALLBACK) {
-            this.handleGuardFallback(cache, sourcePc, nextPc, remBudget <= 0);
+            const currentCycle =
+              this.jitCyclesExecuted + BigInt(pendingCycles + (sliceBudget - remBudget));
+            this.handleGuardFallback(cache, sourcePc, nextPc, remBudget <= 0, currentCycle);
           }
         }
 
@@ -614,7 +637,7 @@ export class WasmJitRuntime {
         pendingCycles += chunkRan;
         remainingTotal -= chunkRan;
         cache.cyclesSinceLastHotChange += chunkRan;
-        this.maybeRelinkHotRegions(cache);
+        this.maybeRelinkHotRegions(cache, this.jitCyclesExecuted + BigInt(pendingCycles));
         if (remainingTotal <= 0) {
           break;
         }
@@ -702,6 +725,9 @@ export class WasmJitRuntime {
         hotProfileState: new Uint8Array(MAX_ROM_WORDS),
         hotProfileAllocs: new Map<number, HotProfileAllocation>(),
         coldBranchPcs: new Map<number, readonly number[]>(),
+        coldExitMonitors: new Map<number, ColdExitMonitorAllocation>(),
+        blacklistedColdPcs: new Map<number, Set<number>>(),
+        retiredColdExitSlots: [],
         profiledEntryD: new Map<number, number>(),
         profileSlots: new ProfileSlotAllocator(BRANCH_PROFILE_INT32_LEN),
         hotItems: new Map<number, WasmRegionBatchItem>(),
@@ -842,8 +868,11 @@ export class WasmJitRuntime {
     cache.cyclesSinceLastHotChange = 0;
   }
 
-  private relinkCacheHotRegions(cache: WasmProfileCache): number {
-    this.flushActiveHotProfilesForRelink(cache);
+  private relinkCacheHotRegions(
+    cache: WasmProfileCache,
+    currentCycle = this.jitCyclesExecuted,
+  ): number {
+    this.harvestActiveHotProfiles(cache, currentCycle);
     const count = cache.hotItems.size;
     if (count < 2 || count > MAX_RELINK_REGIONS) {
       cache.pendingHotPcs.clear();
@@ -853,6 +882,10 @@ export class WasmJitRuntime {
     const t0 = performance.now();
     this.instantiateBatch(cache, items, true);
     this.totalCompileTimeMs += performance.now() - t0;
+    for (const retired of cache.retiredColdExitSlots) {
+      cache.profileSlots.free(retired.baseSlot, retired.slotCount);
+    }
+    cache.retiredColdExitSlots.length = 0;
     cache.directLinkedPcs.clear();
     if (this.enableDirectCalls) {
       for (const item of items) {
@@ -874,7 +907,11 @@ export class WasmJitRuntime {
     return count;
   }
 
-  private relinkPendingDeltaBatch(cache: WasmProfileCache): number {
+  private relinkPendingDeltaBatch(
+    cache: WasmProfileCache,
+    currentCycle = this.jitCyclesExecuted,
+  ): number {
+    this.harvestActiveHotProfiles(cache, currentCycle, cache.pendingHotPcs);
     const items: WasmRegionBatchItem[] = [];
     for (const pc of cache.pendingHotPcs) {
       const item = cache.hotItems.get(pc);
@@ -904,56 +941,107 @@ export class WasmJitRuntime {
     return items.length;
   }
 
-  private maybeRelinkHotRegions(cache: WasmProfileCache): void {
+  private maybeRelinkHotRegions(
+    cache: WasmProfileCache,
+    currentCycle = this.jitCyclesExecuted,
+  ): void {
     const pending = cache.pendingHotPcs.size;
-    if (pending === 0) {
-      return;
-    }
     const totalHot = cache.hotItems.size;
     const quiet = cache.cyclesSinceLastHotChange >= RELINK_QUIET_CYCLES;
 
-    // Tier 1: Full primary consolidation on initial set or major >= 50% growth (capped at MAX_FULL_RELINKS).
-    const canFullLink =
-      totalHot >= MIN_FULL_LINK_REGIONS &&
-      totalHot <= MAX_RELINK_REGIONS &&
-      cache.fullRelinkCount < MAX_FULL_RELINKS;
-    if (canFullLink) {
-      const fullQuietThreshold =
-        cache.lastLinkedCount === 0
-          ? MIN_FULL_LINK_REGIONS
-          : Math.max(MIN_FULL_LINK_REGIONS, cache.lastLinkedCount >>> 1);
-      const fullBurstThreshold = Math.max(FULL_LINK_BURST_MIN, cache.lastLinkedCount);
-      if ((quiet && pending >= fullQuietThreshold) || pending >= fullBurstThreshold) {
-        this.relinkCacheHotRegions(cache);
+    if (pending > 0) {
+      // Tier 1: Full primary consolidation on initial set or major >= 50% growth (capped at MAX_FULL_RELINKS).
+      const canFullLink =
+        totalHot >= MIN_FULL_LINK_REGIONS &&
+        totalHot <= MAX_RELINK_REGIONS &&
+        cache.fullRelinkCount < MAX_FULL_RELINKS;
+      if (canFullLink) {
+        const fullQuietThreshold =
+          cache.lastLinkedCount === 0
+            ? MIN_FULL_LINK_REGIONS
+            : Math.max(MIN_FULL_LINK_REGIONS, cache.lastLinkedCount >>> 1);
+        const fullBurstThreshold = Math.max(FULL_LINK_BURST_MIN, cache.lastLinkedCount);
+        if ((quiet && pending >= fullQuietThreshold) || pending >= fullBurstThreshold) {
+          this.relinkCacheHotRegions(cache, currentCycle);
+          return;
+        }
+        if (pending >= fullQuietThreshold) {
+          // Accumulating a major working-set shift; wait for quiet window or full burst instead of preempting with a delta batch.
+          return;
+        }
+      }
+
+      // Refresh direct intra-module callers once after a quiet window if a direct-linked callee recompiled.
+      if (
+        cache.directTargetsDirty &&
+        quiet &&
+        cache.staleRelinkCount < MAX_STALE_RELINKS &&
+        totalHot >= 2 &&
+        totalHot <= MAX_RELINK_REGIONS
+      ) {
+        cache.staleRelinkCount++;
+        this.staleRelinkCount++;
+        this.relinkCacheHotRegions(cache, currentCycle);
         return;
       }
-      if (pending >= fullQuietThreshold) {
-        // Accumulating a major working-set shift; wait for quiet window or full burst instead of preempting with a delta batch.
+
+      // Tier 2: Non-destructive delta-batch consolidation once a primary module exists.
+      if (
+        cache.lastLinkedCount > 0 &&
+        pending <= MAX_RELINK_REGIONS &&
+        ((quiet && pending >= DELTA_BATCH_QUIET_MIN) || pending >= DELTA_BATCH_BURST_MIN)
+      ) {
+        this.relinkPendingDeltaBatch(cache, currentCycle);
         return;
       }
     }
 
-    // Refresh direct intra-module callers once after a quiet window if a direct-linked callee recompiled.
-    if (
-      cache.directTargetsDirty &&
-      quiet &&
-      cache.staleRelinkCount < MAX_STALE_RELINKS &&
-      totalHot >= 2 &&
-      totalHot <= MAX_RELINK_REGIONS
-    ) {
-      cache.staleRelinkCount++;
-      this.staleRelinkCount++;
-      this.relinkCacheHotRegions(cache);
-      return;
-    }
-
-    // Tier 2: Non-destructive delta-batch consolidation once a primary module exists.
-    if (
-      cache.lastLinkedCount > 0 &&
-      pending <= MAX_RELINK_REGIONS &&
-      ((quiet && pending >= DELTA_BATCH_QUIET_MIN) || pending >= DELTA_BATCH_BURST_MIN)
-    ) {
-      this.relinkPendingDeltaBatch(cache);
+    // Tiny-ROM or post-relink small-trickle harvest so no region stays instrumented forever.
+    if (cache.hotProfileAllocs.size > 0) {
+      let shouldHarvest = false;
+      if (totalHot < MIN_FULL_LINK_REGIONS) {
+        if (cache.cyclesSinceLastHotChange >= TINY_ROM_PROFILE_HARVEST_CYCLES) {
+          if (quiet) {
+            shouldHarvest = true;
+          } else {
+            for (const alloc of cache.hotProfileAllocs.values()) {
+              if ((this.views.branchProfile[alloc.baseSlot] ?? 0) >= BRANCH_PROFILE_MIN_IF_HITS) {
+                shouldHarvest = true;
+                break;
+              }
+            }
+          }
+        }
+      } else if (quiet) {
+        shouldHarvest = true;
+      }
+      if (shouldHarvest) {
+        const harvestedPcs = this.harvestActiveHotProfiles(cache, currentCycle);
+        const batch: WasmRegionBatchItem[] = [];
+        for (const pc of harvestedPcs) {
+          const item = cache.hotItems.get(pc);
+          if (item) batch.push(item);
+        }
+        if (batch.length > 0) {
+          const t0 = performance.now();
+          this.instantiateBatch(
+            cache,
+            batch,
+            totalHot < MIN_FULL_LINK_REGIONS || batch.length >= 2,
+          );
+          this.totalCompileTimeMs += performance.now() - t0;
+          if (this.enableDirectCalls && (totalHot < MIN_FULL_LINK_REGIONS || batch.length >= 2)) {
+            for (const item of batch) {
+              if (
+                item.emitOptions?.profileIndirectExits !== true &&
+                item.emitOptions?.hotProfile === undefined
+              ) {
+                cache.directLinkedPcs.add(item.entryPc);
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -978,7 +1066,6 @@ export class WasmJitRuntime {
         cache.profile.speculativeGuards &&
         (cache.indirectState[entryPc] ?? IndirectState.IDLE) === IndirectState.IDLE,
       allowHotProfile:
-        cache.fullRelinkCount === 0 &&
         cache.profile.speculativeGuards &&
         (cache.hotProfileState[entryPc] ?? HotProfileState.IDLE) === HotProfileState.IDLE,
       excludedPcs: cache.coldBranchPcs.get(entryPc),
@@ -1081,16 +1168,81 @@ export class WasmJitRuntime {
     cache.profileSlots.free(alloc.baseSlot, alloc.slotCount);
   }
 
+  private retireColdExitMonitor(cache: WasmProfileCache, entryPc: number): void {
+    const mon = cache.coldExitMonitors.get(entryPc);
+    if (!mon) return;
+    cache.coldExitMonitors.delete(entryPc);
+    if (cache.directLinkedPcs.has(entryPc)) {
+      this.views.branchProfile.fill(
+        RETIRED_COLD_EXIT_COUNTER,
+        mon.baseSlot,
+        mon.baseSlot + mon.slotCount,
+      );
+      cache.retiredColdExitSlots.push({ baseSlot: mon.baseSlot, slotCount: mon.slotCount });
+    } else {
+      cache.profileSlots.free(mon.baseSlot, mon.slotCount);
+    }
+  }
+
+  private attachColdExitMonitor(
+    cache: WasmProfileCache,
+    entryPc: number,
+    coldPcs: readonly number[] | undefined,
+    currentCycle: bigint,
+  ): ColdExitMonitorConfig | undefined {
+    this.retireColdExitMonitor(cache, entryPc);
+    if (!coldPcs || coldPcs.length === 0) {
+      return undefined;
+    }
+    const baseSlot = cache.profileSlots.allocate(coldPcs.length, this.views.branchProfile);
+    if (baseSlot < 0) {
+      return undefined;
+    }
+    const targetToSlot = new Map<number, number>();
+    const lastCheckCycle = new Map<number, bigint>();
+    for (let i = 0; i < coldPcs.length; i++) {
+      const targetPc = (coldPcs[i] ?? 0) & 0x7fff;
+      targetToSlot.set(targetPc, baseSlot + i);
+      lastCheckCycle.set(targetPc, currentCycle);
+    }
+    cache.coldExitMonitors.set(entryPc, {
+      baseSlot,
+      slotCount: coldPcs.length,
+      targetToSlot,
+      lastCheckCycle,
+    });
+    return {
+      coldTargetSlots: targetToSlot,
+      checkThreshold: COLD_EXIT_CHECK_THRESHOLD,
+    };
+  }
+
+  private withColdExitMonitor(
+    emitOptions: WasmEmitOptions | undefined,
+    coldExitMonitor: ColdExitMonitorConfig | undefined,
+  ): WasmEmitOptions | undefined {
+    if (!coldExitMonitor) {
+      return emitOptions;
+    }
+    return {
+      ...(emitOptions ?? {}),
+      coldExitMonitor,
+    };
+  }
+
   private stripHotProfileItem(item: WasmRegionBatchItem): WasmRegionBatchItem {
     const emitOpts = item.emitOptions;
     if (!emitOpts?.hotProfile) {
       return item;
     }
     const restEmit: WasmEmitOptions | undefined =
-      emitOpts.profileIndirectExits || emitOpts.reportGuardFallback === false
+      emitOpts.profileIndirectExits ||
+      emitOpts.reportGuardFallback === false ||
+      emitOpts.coldExitMonitor !== undefined
         ? {
             ...(emitOpts.profileIndirectExits ? { profileIndirectExits: true } : {}),
             ...(emitOpts.reportGuardFallback === false ? { reportGuardFallback: false } : {}),
+            ...(emitOpts.coldExitMonitor ? { coldExitMonitor: emitOpts.coldExitMonitor } : {}),
           }
         : undefined;
     return {
@@ -1105,32 +1257,40 @@ export class WasmJitRuntime {
     cache: WasmProfileCache,
     pc: number,
     alloc: HotProfileAllocation,
-    liveA: number,
-    liveD: number,
+    liveA: number | undefined,
+    liveD: number | undefined,
   ): {
     readonly candidate: CompiledCandidate | null;
     readonly appliedAny: boolean;
+    readonly appliedColdPcs: readonly number[] | undefined;
   } {
     const analysis = this.analysis;
-    if (!analysis) return { candidate: null, appliedAny: false };
+    if (!analysis) {
+      return { candidate: null, appliedAny: false, appliedColdPcs: undefined };
+    }
     const { coldBranchPcs, profiledEntryD } = analyzeHotProfileCounters(
       this.views.branchProfile,
       alloc,
     );
+    const blacklist = cache.blacklistedColdPcs.get(pc);
+    const filteredCold = coldBranchPcs.filter(
+      (cp) => !cache.hotItems.has(cp) && !blacklist?.has(cp),
+    );
     const disabledMask = cache.disabledRegEqMask[pc] ?? 0;
     const tryEntryD = profiledEntryD !== null && (disabledMask & 2) === 0;
-    if (coldBranchPcs.length === 0 && !tryEntryD) {
-      return { candidate: null, appliedAny: false };
+    if (filteredCold.length === 0 && !tryEntryD) {
+      return { candidate: null, appliedAny: false, appliedColdPcs: undefined };
     }
 
     const effectiveEntryD = tryEntryD ? profiledEntryD : cache.profiledEntryD.get(pc);
-    const effectiveCold = coldBranchPcs.length > 0 ? coldBranchPcs : cache.coldBranchPcs.get(pc);
+    const existingCold = cache.coldBranchPcs.get(pc);
+    const effectiveCold = filteredCold.length > 0 ? filteredCold : existingCold;
 
     const t0 = performance.now();
     let candidate = this.compileWithSafetyFallback(cache, analysis, pc, cache.profile, {
       liveRam: this.views.ram,
-      liveA,
-      liveD,
+      ...(liveA !== undefined ? { liveA } : {}),
+      ...(liveD !== undefined ? { liveD } : {}),
       ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
       ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
       excludedPcs: effectiveCold,
@@ -1139,29 +1299,34 @@ export class WasmJitRuntime {
       allowHotProfile: false,
     });
     let appliedCold = false;
-    if (coldBranchPcs.length > 0) {
+    let appliedColdPcs: readonly number[] | undefined = existingCold;
+    if (filteredCold.length > 0) {
       const splitOps = countStructuredOps(candidate.structured.body);
       const worthwhile = isColdBranchSplitWorthwhile(
         alloc.origOps,
         alloc.origGuards,
         alloc.origHasLoop,
+        alloc.origWasCapped,
         splitOps,
         candidate.guards.length,
         candidate.structured.hasLoop,
+        candidate.wasCapped,
       );
       if (worthwhile) {
-        cache.coldBranchPcs.set(pc, coldBranchPcs);
+        cache.coldBranchPcs.set(pc, filteredCold);
         this.branchProfileRecompileCount++;
         appliedCold = true;
+        appliedColdPcs = filteredCold;
       } else {
-        cache.coldBranchPcs.delete(pc);
+        appliedColdPcs = existingCold;
         if (tryEntryD) {
           candidate = this.compileWithSafetyFallback(cache, analysis, pc, cache.profile, {
             liveRam: this.views.ram,
-            liveA,
-            liveD,
+            ...(liveA !== undefined ? { liveA } : {}),
+            ...(liveD !== undefined ? { liveD } : {}),
             ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
             ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
+            excludedPcs: existingCold,
             profiledEntryD: effectiveEntryD,
             allowIndirectProfile: false,
             allowHotProfile: false,
@@ -1182,21 +1347,62 @@ export class WasmJitRuntime {
       }
     }
     if (!appliedCold && !appliedD) {
-      return { candidate: null, appliedAny: false };
+      return { candidate: null, appliedAny: false, appliedColdPcs: undefined };
     }
-    return { candidate, appliedAny: true };
+    return { candidate, appliedAny: true, appliedColdPcs };
   }
 
-  private flushActiveHotProfilesForRelink(cache: WasmProfileCache): void {
-    if (cache.hotProfileAllocs.size === 0) return;
-    for (const pc of Array.from(cache.hotProfileAllocs.keys())) {
-      this.releaseHotProfileSlot(cache, pc);
+  private harvestActiveHotProfiles(
+    cache: WasmProfileCache,
+    currentCycle: bigint,
+    onlyPcs?: ReadonlySet<number>,
+  ): number[] {
+    if (cache.hotProfileAllocs.size === 0) return [];
+    const targetPcs = onlyPcs ? Array.from(onlyPcs) : Array.from(cache.hotProfileAllocs.keys());
+    const harvested: number[] = [];
+    for (const pc of targetPcs) {
+      const alloc = cache.hotProfileAllocs.get(pc);
+      if (!alloc) continue;
       cache.hotProfileState[pc] = HotProfileState.DONE;
+      const entryHits = this.views.branchProfile[alloc.baseSlot] ?? 0;
       const prev = cache.hotItems.get(pc);
+
+      if (entryHits >= BRANCH_PROFILE_MIN_SAMPLES) {
+        const { candidate, appliedAny, appliedColdPcs } = this.compileUninstrumentedProfileResult(
+          cache,
+          pc,
+          alloc,
+          alloc.origLiveA,
+          alloc.origLiveD,
+        );
+        this.releaseHotProfileSlot(cache, pc);
+        if (appliedAny && candidate) {
+          const monitor = this.attachColdExitMonitor(cache, pc, appliedColdPcs, currentCycle);
+          const emitOptions = this.withColdExitMonitor(candidate.emitOptions, monitor);
+          const item: WasmRegionBatchItem = {
+            entryPc: pc,
+            structured: candidate.structured,
+            profile: cache.profile,
+            ...(emitOptions ? { emitOptions } : {}),
+          };
+          cache.hotItems.set(pc, item);
+          if (cache.directLinkedPcs.has(pc)) {
+            cache.directTargetsDirty = true;
+          }
+          this.registerCompiledMeta(cache, pc, candidate, false);
+          harvested.push(pc);
+          continue;
+        }
+      } else {
+        this.releaseHotProfileSlot(cache, pc);
+      }
+
       if (prev) {
         cache.hotItems.set(pc, this.stripHotProfileItem(prev));
+        harvested.push(pc);
       }
     }
+    return harvested;
   }
 
   private finishHotProfile(
@@ -1204,6 +1410,7 @@ export class WasmJitRuntime {
     entryPc: number,
     liveA: number,
     liveD: number,
+    currentCycle: bigint,
   ): void {
     const pc = entryPc & 0x7fff;
     const alloc = cache.hotProfileAllocs.get(pc);
@@ -1220,22 +1427,24 @@ export class WasmJitRuntime {
       return;
     }
 
-    const { candidate, appliedAny } = this.compileUninstrumentedProfileResult(
+    const { candidate, appliedAny, appliedColdPcs } = this.compileUninstrumentedProfileResult(
       cache,
       pc,
       alloc,
-      liveA,
-      liveD,
+      alloc.origLiveA ?? liveA,
+      alloc.origLiveD ?? liveD,
     );
     this.releaseHotProfileSlot(cache, pc);
 
     let item: WasmRegionBatchItem;
     if (appliedAny && candidate) {
+      const monitor = this.attachColdExitMonitor(cache, pc, appliedColdPcs, currentCycle);
+      const emitOptions = this.withColdExitMonitor(candidate.emitOptions, monitor);
       item = {
         entryPc: pc,
         structured: candidate.structured,
         profile: cache.profile,
-        ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+        ...(emitOptions ? { emitOptions } : {}),
       };
       this.registerCompiledMeta(cache, pc, candidate, false);
     } else if (prev) {
@@ -1248,6 +1457,54 @@ export class WasmJitRuntime {
     this.instantiateBatch(cache, [item]);
     this.totalCompileTimeMs += performance.now() - t0;
     this.recordHotItem(cache, item);
+  }
+
+  private handleColdExitCheck(
+    cache: WasmProfileCache,
+    sourcePc: number,
+    coldPc: number,
+    currentCycle: bigint,
+  ): void {
+    const pc = sourcePc & 0x7fff;
+    const targetPc = coldPc & 0x7fff;
+    const mon = cache.coldExitMonitors.get(pc);
+    const slot = mon?.targetToSlot.get(targetPc);
+    if (!mon || slot === undefined) {
+      return;
+    }
+    const prevCycle = mon.lastCheckCycle.get(targetPc) ?? currentCycle;
+    const elapsed = currentCycle - prevCycle;
+    if (elapsed > BigInt(COLD_EXIT_HOT_WINDOW_CYCLES)) {
+      this.views.branchProfile[slot] = 0;
+      mon.lastCheckCycle.set(targetPc, currentCycle);
+      return;
+    }
+
+    let blacklist = cache.blacklistedColdPcs.get(pc);
+    if (!blacklist) {
+      blacklist = new Set<number>();
+      cache.blacklistedColdPcs.set(pc, blacklist);
+    }
+    blacklist.add(targetPc);
+
+    const existingCold = cache.coldBranchPcs.get(pc);
+    if (existingCold) {
+      const remaining = existingCold.filter((cp) => cp !== targetPc);
+      if (remaining.length > 0) {
+        cache.coldBranchPcs.set(pc, remaining);
+      } else {
+        cache.coldBranchPcs.delete(pc);
+      }
+    }
+
+    this.retireColdExitMonitor(cache, pc);
+    this.coldExitUnsplitCount++;
+    this.reinstallRegion(cache, pc, {
+      liveRam: this.views.ram,
+      allowIndirectProfile: false,
+      allowHotProfile: false,
+      currentCycle,
+    });
   }
 
   private reinstallRegion(
@@ -1267,17 +1524,19 @@ export class WasmJitRuntime {
       readonly profiledEntryD?: number;
       readonly skipStaticGuardEq?: boolean;
       readonly reportGuardFallback?: boolean;
+      readonly currentCycle?: bigint;
     },
   ): CompiledCandidate | null {
     const analysis = this.analysis;
     if (!analysis) return null;
     this.releaseHotProfileSlot(cache, entryPc);
     const disabledMask = cache.disabledRegEqMask[entryPc] ?? 0;
+    const effectiveCold = options.excludedPcs ?? cache.coldBranchPcs.get(entryPc);
     const effectiveOpts = {
       ...options,
       ...((disabledMask & 1) !== 0 ? { allowRegEqA: false } : {}),
       ...((disabledMask & 2) !== 0 ? { allowRegEqD: false } : {}),
-      excludedPcs: options.excludedPcs ?? cache.coldBranchPcs.get(entryPc),
+      excludedPcs: effectiveCold,
       profiledEntryD:
         (disabledMask & 2) === 0
           ? (options.profiledEntryD ?? cache.profiledEntryD.get(entryPc))
@@ -1291,11 +1550,18 @@ export class WasmJitRuntime {
       cache.profile,
       effectiveOpts,
     );
+    const monitor = this.attachColdExitMonitor(
+      cache,
+      entryPc,
+      effectiveCold,
+      options.currentCycle ?? this.jitCyclesExecuted,
+    );
+    const emitOptions = this.withColdExitMonitor(candidate.emitOptions, monitor);
     const item: WasmRegionBatchItem = {
       entryPc,
       structured: candidate.structured,
       profile: cache.profile,
-      ...(candidate.emitOptions ? { emitOptions: candidate.emitOptions } : {}),
+      ...(emitOptions ? { emitOptions } : {}),
     };
     this.instantiateBatch(cache, [item]);
     this.totalCompileTimeMs += performance.now() - t0;
@@ -1309,6 +1575,7 @@ export class WasmJitRuntime {
     entryPc: number,
     missedPc: number,
     exhaustedBudgetInFallback: boolean,
+    currentCycle = this.jitCyclesExecuted,
   ): void {
     const analysis = this.analysis;
     if (!analysis || !cache.profile.speculativeGuards) {
@@ -1389,11 +1656,13 @@ export class WasmJitRuntime {
       });
       const nextSig = formatRangeGuardSignature(rangeCandidate.guards);
       if (nextSig.length > 0 && nextSig !== prevSig) {
+        const monitor = this.attachColdExitMonitor(cache, entryPc, coldPcs, currentCycle);
+        const emitOptions = this.withColdExitMonitor(rangeCandidate.emitOptions, monitor);
         const item: WasmRegionBatchItem = {
           entryPc,
           structured: rangeCandidate.structured,
           profile: cache.profile,
-          ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+          ...(emitOptions ? { emitOptions } : {}),
         };
         this.instantiateBatch(cache, [item]);
         this.totalCompileTimeMs += performance.now() - t0;
@@ -1403,11 +1672,13 @@ export class WasmJitRuntime {
         return;
       }
       if (nextSig.length === 0 && !isIndirectSpec) {
+        const monitor = this.attachColdExitMonitor(cache, entryPc, coldPcs, currentCycle);
+        const emitOptions = this.withColdExitMonitor(rangeCandidate.emitOptions, monitor);
         const item: WasmRegionBatchItem = {
           entryPc,
           structured: rangeCandidate.structured,
           profile: cache.profile,
-          ...(rangeCandidate.emitOptions ? { emitOptions: rangeCandidate.emitOptions } : {}),
+          ...(emitOptions ? { emitOptions } : {}),
         };
         this.instantiateBatch(cache, [item]);
         this.totalCompileTimeMs += performance.now() - t0;
@@ -1487,11 +1758,13 @@ export class WasmJitRuntime {
     cache.recompileCounts[entryPc] = MAX_GUARD_RECOMPILES;
     if (rangeCandidate) {
       const t0 = performance.now();
+      const monitor = this.attachColdExitMonitor(cache, entryPc, coldPcs, currentCycle);
+      const emitOptions = this.withColdExitMonitor({ reportGuardFallback: false }, monitor);
       const item: WasmRegionBatchItem = {
         entryPc,
         structured: rangeCandidate.structured,
         profile: cache.profile,
-        emitOptions: { reportGuardFallback: false },
+        emitOptions,
       };
       this.instantiateBatch(cache, [item]);
       this.totalCompileTimeMs += performance.now() - t0;
@@ -1502,6 +1775,7 @@ export class WasmJitRuntime {
         liveRam: this.views.ram,
         allowIndirectProfile: false,
         reportGuardFallback: false,
+        currentCycle,
       });
     }
   }
@@ -1620,7 +1894,12 @@ export class WasmJitRuntime {
                 elseSlot,
               });
             }
-            hotProfile = { entryCountSlot, entryDSlot, ifArmSlots };
+            hotProfile = {
+              entryCountSlot,
+              entryDSlot,
+              ifArmSlots,
+              sampleLimit: wantEntryD ? BRANCH_PROFILE_SAMPLES : 0,
+            };
             hotProfileAlloc = {
               baseSlot,
               slotCount,
@@ -1629,6 +1908,9 @@ export class WasmJitRuntime {
               origOps: countStructuredOps(structured.body),
               origGuards: guards.length,
               origHasLoop: structured.hasLoop,
+              origWasCapped: wasCapped,
+              ...(options?.liveA !== undefined ? { origLiveA: options.liveA } : {}),
+              ...(options?.liveD !== undefined ? { origLiveD: options.liveD } : {}),
             };
           }
         }
@@ -1647,6 +1929,7 @@ export class WasmJitRuntime {
         guards,
         ...(emitOptions ? { emitOptions } : {}),
         profilingIndirect,
+        wasCapped,
         ...(hotProfileAlloc ? { hotProfileAlloc } : {}),
       };
     };

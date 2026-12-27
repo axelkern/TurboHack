@@ -12,7 +12,11 @@ import { HACK_KBD_ADDR, HACK_VRAM_END, HACK_VRAM_START } from '../../platforms/h
 import type { RomStaticAnalysis } from '../analyzer/staticAnalyzer.js';
 import { LocalSlot, type BranchCond, type ExitTarget, type ValId } from '../ir/ssaIr.js';
 import type { CompileProfile } from '../profile.js';
-import { BRANCH_PROFILE_SAMPLES, type HotProfileEmitConfig } from '../runtimeUtils.js';
+import {
+  BRANCH_PROFILE_SAMPLES,
+  type ColdExitMonitorConfig,
+  type HotProfileEmitConfig,
+} from '../runtimeUtils.js';
 import type {
   ColdExitValues,
   StructuredNode,
@@ -30,6 +34,7 @@ export const BlockExitCode = {
   INDIRECT_PROFILE: 5,
   SUSPECT_HALT: 6,
   BRANCH_PROFILE: 7,
+  COLD_EXIT_CHECK: 8,
 } as const;
 export type BlockExitCodeValue = (typeof BlockExitCode)[keyof typeof BlockExitCode];
 
@@ -65,6 +70,7 @@ export interface JsEmitOptions {
   readonly mmioRead?: (addr: number) => number;
   readonly mmioWrite?: (addr: number, val: number) => number;
   readonly hotProfile?: HotProfileEmitConfig;
+  readonly coldExitMonitor?: ColdExitMonitorConfig;
   readonly branchProfileCounters?: Int32Array;
 }
 
@@ -525,7 +531,10 @@ export function emitJsRegion(
   const mmioWrite = pluginsEnabled ? (options?.mmioWrite ?? noopMmioWrite) : undefined;
   const hotProfile =
     options?.hotProfile && options.branchProfileCounters ? options.hotProfile : undefined;
-  const branchProfileCounters = hotProfile ? options?.branchProfileCounters : undefined;
+  const coldExitMonitor =
+    options?.coldExitMonitor && options.branchProfileCounters ? options.coldExitMonitor : undefined;
+  const branchProfileCounters =
+    hotProfile || coldExitMonitor ? options?.branchProfileCounters : undefined;
   const stats = collectTreeAnalysis(structured.body, profile);
 
   const fusedEq: FusedEqSubs = stats.hasDispatchLoop
@@ -573,11 +582,18 @@ export function emitJsRegion(
   }
   lines.push("'use strict';");
   if (hotProfile) {
-    lines.push(`const __pcnt = __bp[${hotProfile.entryCountSlot}] | 0;`);
-    lines.push(
-      `if (__pcnt >= ${BRANCH_PROFILE_SAMPLES}) { state[${StateIndex.PC}] = ${structured.entryPc & 0x7fff}; return ${BlockExitCode.BRANCH_PROFILE}; }`,
-    );
-    lines.push(`__bp[${hotProfile.entryCountSlot}] = (__pcnt + 1) | 0;`);
+    const sampleLimit = hotProfile.sampleLimit ?? BRANCH_PROFILE_SAMPLES;
+    if (sampleLimit > 0) {
+      lines.push(`const __pcnt = __bp[${hotProfile.entryCountSlot}] | 0;`);
+      lines.push(
+        `if (__pcnt >= ${sampleLimit}) { state[${StateIndex.PC}] = ${structured.entryPc & 0x7fff}; return ${BlockExitCode.BRANCH_PROFILE}; }`,
+      );
+      lines.push(`__bp[${hotProfile.entryCountSlot}] = (__pcnt + 1) | 0;`);
+    } else {
+      lines.push(
+        `__bp[${hotProfile.entryCountSlot}] = ((__bp[${hotProfile.entryCountSlot}] | 0) + 1) | 0;`,
+      );
+    }
     if (hotProfile.entryDSlot >= 0) {
       const candSlot = hotProfile.entryDSlot;
       const netSlot = candSlot + 1;
@@ -805,7 +821,13 @@ export function emitJsRegion(
 
     if (target.kind === 'Direct') {
       const nextPc = target.nextPc;
-      const alwaysFlush = profile.illegalAccessMode !== IllegalAccessMode.IGNORE || nodeStaticHalt;
+      const coldMonitorSlot = !inGuardFallback
+        ? coldExitMonitor?.coldTargetSlots.get(nextPc)
+        : undefined;
+      const alwaysFlush =
+        profile.illegalAccessMode !== IllegalAccessMode.IGNORE ||
+        nodeStaticHalt ||
+        coldMonitorSlot !== undefined;
       const needHotA = exprA !== null && (alwaysFlush || (analysis.killsA[nextPc] ?? 0) === 0);
       const needHotD = exprD !== null && (alwaysFlush || (analysis.killsD[nextPc] ?? 0) === 0);
 
@@ -834,11 +856,15 @@ export function emitJsRegion(
       lines.push(`${indent}state[${StateIndex.BUDGET}] = ${needBLocal ? 'b' : budgetExpr};`);
       if (nodeStaticHalt) {
         lines.push(
-          `${indent}return state[${StateIndex.FAST_HALT_ENABLED}] !== 0 ? ${BlockExitCode.SUSPECT_HALT} : ${exitCode};`,
+          `${indent}if (state[${StateIndex.FAST_HALT_ENABLED}] !== 0) return ${BlockExitCode.SUSPECT_HALT};`,
         );
-      } else {
-        lines.push(`${indent}return ${exitCode};`);
       }
+      if (coldMonitorSlot !== undefined && coldExitMonitor) {
+        lines.push(
+          `${indent}const __ce = ((__bp[${coldMonitorSlot}] | 0) + 1) | 0; __bp[${coldMonitorSlot}] = __ce; if (__ce >= ${coldExitMonitor.checkThreshold}) return ${BlockExitCode.COLD_EXIT_CHECK};`,
+        );
+      }
+      lines.push(`${indent}return ${exitCode};`);
       return;
     }
 

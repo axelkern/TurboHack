@@ -24,9 +24,11 @@ import {
   BRANCH_PROFILE_MIN_IF_HITS,
   BRANCH_PROFILE_MIN_SAMPLES,
   BRANCH_PROFILE_SAMPLES,
+  COLD_EXIT_CHECK_THRESHOLD,
   ENTRY_D_BOYER_MOORE_MIN_NET,
   isColdBranchSplitWorthwhile,
   ProfileSlotAllocator,
+  RETIRED_COLD_EXIT_COUNTER,
   type HotProfileAllocation,
 } from '../../src/compiler/runtimeUtils.js';
 import { WasmJitRuntime } from '../../src/compiler/wasm/wasmRuntime.js';
@@ -186,6 +188,7 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
       origOps: 100,
       origGuards: 2,
       origHasLoop: false,
+      origWasCapped: true,
     };
 
     // Early flush at 64 samples: 57/64 -> net=50 (< 52) => null; 0/64 => cold; 1/64 (> 1%) => not cold.
@@ -224,13 +227,19 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
     expect(r4.profiledEntryD).toBe(-7);
     expect(r4.coldBranchPcs).toEqual([100]);
 
-    // Profitability gate: reject guard loss, accept loop closure / guard gain / >=20 ops & >=22% cut.
-    expect(isColdBranchSplitWorthwhile(100, 2, false, 60, 1, false)).toBe(false);
-    expect(isColdBranchSplitWorthwhile(100, 2, true, 60, 2, false)).toBe(false);
-    expect(isColdBranchSplitWorthwhile(100, 2, false, 95, 2, true)).toBe(true);
-    expect(isColdBranchSplitWorthwhile(100, 2, false, 95, 3, false)).toBe(true);
-    expect(isColdBranchSplitWorthwhile(100, 2, false, 81, 2, false)).toBe(false);
-    expect(isColdBranchSplitWorthwhile(100, 2, false, 78, 2, false)).toBe(true);
+    // Strict structural-unlock gate:
+    // - reject guard/loop loss
+    // - accept loop closure / guard gain
+    // - accept uncapping (true -> false) ONLY with >=20 ops & >=22% cut
+    // - reject op-reduction-only split when still capped (true -> true)
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 60, 1, false, false)).toBe(false);
+    expect(isColdBranchSplitWorthwhile(100, 2, true, true, 60, 2, false, false)).toBe(false);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 95, 2, true, true)).toBe(true);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 95, 3, false, true)).toBe(true);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 78, 2, false, false)).toBe(true);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 81, 2, false, false)).toBe(false);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, true, 60, 2, false, true)).toBe(false);
+    expect(isColdBranchSplitWorthwhile(100, 2, false, false, 60, 2, false, false)).toBe(false);
   });
 
   it('keeps predecessor blocks eligible when coldStaticIds excludes a cold arm and reports wasCapped', () => {
@@ -334,8 +343,8 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
     // compiled directly. `DISPATCH` contains an inlined cold `If` arm (>= 20 ops, >= 22% of
     // region) AND exceeds maxAcyclicInstrs at `LATE_CAP`, so `#14a` splits it out-of-line
     // after 256 samples and keeps 3-way parity when the cold branch later fires!
-    const coldBody = Array.from({ length: 10 }, (_, i) => `@${20 + i}\nM=M+1`).join('\n');
-    const latePad = Array.from({ length: 16 }, (_, i) => `@${35 + (i % 4)}\nM=M+1`).join('\n');
+    const coldBody = Array.from({ length: 16 }, (_, i) => `@${20 + i}\nM=M+1`).join('\n');
+    const latePad = Array.from({ length: 6 }, (_, i) => `@${40 + i}\nM=M+1`).join('\n');
     const asm = `
       @DISPATCH
       D=A
@@ -402,7 +411,7 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
       assertParity(ref.cpu, js.cpu, wasm.cpu, `mode=${illegalMode} phase2-flipped`);
     }
 
-    // With maxAcyclicInstrs=48, COLD_ARM (22 instrs) fits inside DISPATCH while LATE_CAP triggers wasCapped.
+    // With maxAcyclicInstrs=56, COLD_ARM (34 instrs) fits inside DISPATCH while LATE_CAP triggers wasCapped.
     const alloc = createSharedMemory(false);
     const views = attachMemoryViews(alloc.buffer, false);
     const cpu = new HackInterpreter(views);
@@ -412,7 +421,7 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
       views,
       cpu,
       alloc.wasmMemory ?? new WebAssembly.Memory({ initial: 7 }),
-      { maxAcyclicInstrs: 48 },
+      { maxAcyclicInstrs: 56 },
       { enableBranchProfile: true },
     );
     wasmCap.onRomLoaded(rom.length);
@@ -425,12 +434,203 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
     refCpu.loadRom(rom);
     refViews.ram[1] = 0;
     refCpu.runCycles(16_000, false);
-    // Exact parity even across the 129th-entry BRANCH_PROFILE zero-cycle trigger!
+    // Exact parity even across the harvested split & cold-exit monitor emission!
     expect(cpu.cycles).toBe(refCpu.cycles);
     expect(cpu.regPc).toBe(refCpu.regPc);
     expect(cpu.regA).toBe(refCpu.regA);
     expect(cpu.regD).toBe(refCpu.regD);
     expect(views.ram.slice(0, 40)).toEqual(refViews.ram.slice(0, 40));
+  });
+
+  it('self-heals hot cold-arm flips, ignores rare hits, rejects already-hot targets, and retires direct-linked slots', () => {
+    const coldBody = Array.from({ length: 16 }, (_, i) => `@${20 + i}\nM=M+1`).join('\n');
+    const latePad = Array.from({ length: 6 }, (_, i) => `@${40 + i}\nM=M+1`).join('\n');
+    const asm = `
+      @DISPATCH
+      D=A
+      @14
+      M=D
+      @DISPATCH
+      D=A
+      @13
+      M=D
+      @14
+      A=M
+      0;JMP
+      (DISPATCH)
+      @3
+      M=M+1
+      @1
+      D=M
+      @COLD_ARM
+      D;JNE
+      @4
+      M=M+1
+      @5
+      M=M+1
+      @DISPATCH_TAIL
+      0;JMP
+      (COLD_ARM)
+      ${coldBody}
+      @DISPATCH_TAIL
+      0;JMP
+      (DISPATCH_TAIL)
+      @6
+      M=M+1
+      @LATE_CAP
+      0;JMP
+      (LATE_CAP)
+      ${latePad}
+      @13
+      A=M
+      0;JMP
+    `;
+    const rom = assembleHackAsm(asm).instructions;
+    const analysis = analyzeRom(rom, rom.length);
+    const coldPc = analysis.blocks.find((b) => b.endPc - b.startPc >= 30)?.startPc ?? -1;
+    expect(coldPc).toBeGreaterThan(0);
+
+    // 1. Self-healing cold-exit rate monitor across IGNORE/WARN/STOP in 3-way parity.
+    for (const illegalMode of [
+      IllegalAccessMode.IGNORE,
+      IllegalAccessMode.WARN,
+      IllegalAccessMode.STOP,
+    ]) {
+      const refAlloc = createSharedMemory(false);
+      const refViews = attachMemoryViews(refAlloc.buffer, false);
+      refViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = illegalMode;
+      const refCpu = new HackInterpreter(refViews);
+      refCpu.loadRom(rom);
+      refViews.ram[1] = 0;
+
+      const jsAlloc = createSharedMemory(false);
+      const jsViews = attachMemoryViews(jsAlloc.buffer, false);
+      jsViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = illegalMode;
+      const jsCpu = new HackInterpreter(jsViews);
+      jsCpu.loadRom(rom);
+      jsViews.ram[1] = 0;
+      const jsJit = new JsJitRuntime(jsViews, jsCpu, { maxAcyclicInstrs: 56 }, null, {
+        enableBranchProfile: true,
+      });
+      jsJit.onRomLoaded(rom.length);
+
+      const wasmAlloc = createSharedMemory(false);
+      const wasmViews = attachMemoryViews(wasmAlloc.buffer, false);
+      wasmViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = illegalMode;
+      const wasmCpu = new HackInterpreter(wasmViews);
+      wasmCpu.loadRom(rom);
+      wasmViews.ram[1] = 0;
+      const wasmJit = new WasmJitRuntime(
+        wasmViews,
+        wasmCpu,
+        wasmAlloc.wasmMemory ?? new WebAssembly.Memory({ initial: 7 }),
+        { maxAcyclicInstrs: 56 },
+        { enableBranchProfile: true },
+      );
+      wasmJit.onRomLoaded(rom.length);
+
+      // Phase 1: warmup & harvest cold split.
+      refCpu.runCycles(16_000, false);
+      jsJit.runCycles(16_000, true);
+      wasmJit.runCycles(16_000, true);
+      expect(jsJit.branchProfileRecompileCount).toBeGreaterThan(0);
+      expect(wasmJit.branchProfileRecompileCount).toBeGreaterThan(0);
+      expect(jsJit.coldExitUnsplitCount).toBe(0);
+      expect(wasmJit.coldExitUnsplitCount).toBe(0);
+      assertParity(refCpu, jsCpu, wasmCpu, `heal mode=${illegalMode} phase1`);
+
+      // Phase 2: rare cold hit after >200k cycles resets counter without un-splitting.
+      refCpu.runCycles(210_000, false);
+      jsJit.runCycles(210_000, true);
+      wasmJit.runCycles(210_000, true);
+      refViews.ram[1] = 1;
+      jsViews.ram[1] = 1;
+      wasmViews.ram[1] = 1;
+      refCpu.runCycles(200, false);
+      jsJit.runCycles(200, true);
+      wasmJit.runCycles(200, true);
+      expect(jsJit.coldExitUnsplitCount).toBe(0);
+      expect(wasmJit.coldExitUnsplitCount).toBe(0);
+      assertParity(refCpu, jsCpu, wasmCpu, `heal mode=${illegalMode} phase2-rare`);
+
+      // Phase 3: sustained hot cold-arm flip (>= 64 hits within <= 200k cycles) triggers un-split.
+      refCpu.runCycles(20_000, false);
+      jsJit.runCycles(20_000, true);
+      wasmJit.runCycles(20_000, true);
+      expect(jsJit.coldExitUnsplitCount).toBeGreaterThan(0);
+      expect(wasmJit.coldExitUnsplitCount).toBeGreaterThan(0);
+      assertParity(refCpu, jsCpu, wasmCpu, `heal mode=${illegalMode} phase3-unsplit`);
+    }
+
+    // 2. Already-hot target rejection & retired direct-link slot safety in WasmJitRuntime.
+    const rAlloc = createSharedMemory(false);
+    const rViews = attachMemoryViews(rAlloc.buffer, false);
+    const rCpu = new HackInterpreter(rViews);
+    rCpu.loadRom(rom);
+    rViews.ram[1] = 0;
+    const wJit = new WasmJitRuntime(
+      rViews,
+      rCpu,
+      rAlloc.wasmMemory ?? new WebAssembly.Memory({ initial: 7 }),
+      { maxAcyclicInstrs: 56 },
+      { enableBranchProfile: true },
+    );
+    wJit.onRomLoaded(rom.length);
+    const wPriv = wJit as unknown as {
+      caches: Map<
+        number,
+        {
+          hotItems: Map<number, unknown>;
+          directLinkedPcs: Set<number>;
+          coldExitMonitors: Map<
+            number,
+            { baseSlot: number; slotCount: number; targetToSlot: Map<number, number> }
+          >;
+          retiredColdExitSlots: { baseSlot: number; slotCount: number }[];
+        }
+      >;
+    };
+    wJit.runCycles(16_000, true);
+    const cache = wPriv.caches.values().next().value;
+    expect(cache).toBeDefined();
+    if (!cache) return;
+    // Verify retired direct-linked slot is filled with RETIRED_COLD_EXIT_COUNTER on un-split.
+    const dispatchEntry = Array.from(cache.coldExitMonitors.keys())[0];
+    expect(dispatchEntry).toBeDefined();
+    if (dispatchEntry !== undefined) {
+      const mon = cache.coldExitMonitors.get(dispatchEntry);
+      expect(mon).toBeDefined();
+      if (!mon) return;
+      const prevSlot = mon.baseSlot;
+      cache.directLinkedPcs.add(dispatchEntry);
+      rViews.ram[1] = 1;
+      wJit.runCycles(COLD_EXIT_CHECK_THRESHOLD * 160, true);
+      expect(wJit.coldExitUnsplitCount).toBeGreaterThan(0);
+      expect(cache.retiredColdExitSlots.length).toBeGreaterThan(0);
+      expect(rViews.branchProfile[prevSlot]).toBe(RETIRED_COLD_EXIT_COUNTER);
+    }
+
+    // Verify already-hot candidate PC in hotItems is rejected during harvest.
+    const hAlloc = createSharedMemory(false);
+    const hViews = attachMemoryViews(hAlloc.buffer, false);
+    const hCpu = new HackInterpreter(hViews);
+    hCpu.loadRom(rom);
+    hViews.ram[1] = 0;
+    const hJit = new WasmJitRuntime(
+      hViews,
+      hCpu,
+      hAlloc.wasmMemory ?? new WebAssembly.Memory({ initial: 7 }),
+      { maxAcyclicInstrs: 56 },
+      { enableBranchProfile: true },
+    );
+    hJit.onRomLoaded(rom.length);
+    const hPriv = hJit as unknown as {
+      caches: Map<number, { hotItems: Map<number, unknown> }>;
+      getOrCreateCache: (p: unknown) => { hotItems: Map<number, unknown> };
+    };
+    hPriv.getOrCreateCache(hJit.getActiveProfile()).hotItems.set(coldPc, { entryPc: coldPc });
+    hJit.runCycles(16_000, true);
+    expect(hJit.branchProfileRecompileCount).toBe(0);
   });
 
   it('specializes monomorphic runtime entry D via Boyer-Moore profiling and demotes safely on change', () => {
@@ -572,7 +772,7 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
   ].filter((name) => fs.existsSync(path.join('roms', name)));
 
   it.skipIf(localRoms.length === 0)(
-    'maintains 3-way parity across local real ROMs past #14 profiling warmup',
+    'maintains 3-way parity across local real ROMs past #14a per-wave relink/harvest',
     () => {
       for (const name of localRoms) {
         const full = path.join('roms', name);
@@ -580,13 +780,15 @@ describe('P4 #14 hot-trace profiling & entry-D specialization', () => {
         const rom = full.endsWith('.asm')
           ? assembleHackAsm(text).instructions
           : parseHackBinary(text).instructions;
-        const { ref, js, wasm, jsJit, wasmJit } = createEngines(rom);
-        ref.cpu.runCycles(300_000, false);
-        jsJit.runCycles(300_000, true);
-        wasmJit.runCycles(300_000, true);
+        const { ref, js, wasm, jsJit, wasmJit } = createEngines(rom, {
+          enableBranchProfile: true,
+        });
+        ref.cpu.runCycles(2_100_000, false);
+        jsJit.runCycles(2_100_000, true);
+        wasmJit.runCycles(2_100_000, true);
         assertParity(ref.cpu, js.cpu, wasm.cpu, `local:${name}`);
       }
     },
-    30_000,
+    60_000,
   );
 });

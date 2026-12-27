@@ -75,9 +75,9 @@ export const WASM_SCRATCH_FAULT_ADDR = WASM_SCRATCH_OFFSET + 28;
 export const WASM_SCRATCH_WARNINGS = WASM_SCRATCH_OFFSET + 32;
 export const WASM_SCRATCH_INT32_LEN = 12;
 
-// Free space `0x52000..0x56FFF`: inline branch-bias & entry-D profiling counters.
+// Free space `0x52000..0x56FFF`: inline branch-bias, entry-D & cold-exit monitor counters.
 export const BRANCH_PROFILE_OFFSET = 0x52000;
-export const BRANCH_PROFILE_INT32_LEN = 1024; // 4 KiB (0x52000..0x52FFF)
+export const BRANCH_PROFILE_INT32_LEN = 2048; // 8 KiB (0x52000..0x53FFF)
 
 export const WARNING_LOG_HEADER_OFFSET = 0x57000;
 export const WARNING_LOG_HEADER_LEN = 4;
