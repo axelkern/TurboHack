@@ -106,6 +106,7 @@ const COMP_CODES: Readonly<Record<string, number>> = {
 
 const VALID_SYMBOL_RE = /^[A-Za-z_.$:][A-Za-z0-9_.$:]*$/;
 const FUNCTION_SYMBOL_RE = /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/;
+const SEMANTIC_PREDEFINED_RAM = new Set(['SP', 'LCL', 'ARG', 'THIS', 'THAT']);
 
 interface ParsedLine {
   readonly lineNumber: number;
@@ -123,6 +124,9 @@ export function assembleHackAsm(source: string, name = 'program.asm'): HackRomIm
   const rawLines = source.split(/\r?\n/);
   const symbols = new Map<string, number>(Object.entries(PREDEFINED_SYMBOLS));
   const labelByPc = new Map<number, string>();
+  const romLabelNames = new Set<string>();
+  const aSymbolByPc = new Map<number, string>();
+  const ramSymbolByAddr = new Map<number, string>();
   const sourceLineByPc = new Map<number, number>();
   const codeLines: ParsedLine[] = [];
 
@@ -145,6 +149,7 @@ export function assembleHackAsm(source: string, name = 'program.asm'): HackRomIm
         throw new HackParseError(`Duplicate label '${label}'`, lineNumber);
       }
       symbols.set(label, romPc);
+      romLabelNames.add(label);
 
       const existing = labelByPc.get(romPc);
       if (!existing || (!FUNCTION_SYMBOL_RE.test(existing) && FUNCTION_SYMBOL_RE.test(label))) {
@@ -195,13 +200,29 @@ export function assembleHackAsm(source: string, name = 'program.asm'): HackRomIm
         const existing = symbols.get(operand);
         if (existing !== undefined) {
           value = existing;
+          if (
+            !romLabelNames.has(operand) &&
+            Object.hasOwn(PREDEFINED_SYMBOLS, operand) &&
+            value >= 0 &&
+            value <= 15
+          ) {
+            const cur = ramSymbolByAddr.get(value);
+            if (
+              !cur ||
+              (SEMANTIC_PREDEFINED_RAM.has(operand) && !SEMANTIC_PREDEFINED_RAM.has(cur))
+            ) {
+              ramSymbolByAddr.set(value, operand);
+            }
+          }
         } else {
           if (nextVarAddr >= HACK_RAM_SIZE) {
             throw new HackParseError(`Variable memory exhausted (>= ${HACK_RAM_SIZE})`, lineNumber);
           }
           value = nextVarAddr++;
           symbols.set(operand, value);
+          ramSymbolByAddr.set(value, operand);
         }
+        aSymbolByPc.set(pc, operand);
       }
       instructions[pc] = value & 0x7fff;
       continue;
@@ -254,6 +275,8 @@ export function assembleHackAsm(source: string, name = 'program.asm'): HackRomIm
     instructions,
     symbols,
     labelByPc,
+    aSymbolByPc,
+    ramSymbolByAddr,
     sourceLineByPc,
     sourceLines: rawLines,
   };

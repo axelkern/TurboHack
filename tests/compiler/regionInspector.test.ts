@@ -16,6 +16,8 @@ import { compileRegion } from '../../src/compiler/pipeline.js';
 import { makeCompileProfile } from '../../src/compiler/profile.js';
 import { IllegalAccessMode } from '../../src/engine/memory/memoryLayout.js';
 import { assembleHackAsm } from '../../src/platforms/hack/assembler.js';
+import { parseHackBinary } from '../../src/platforms/hack/loader.js';
+import { buildRomSymbolTable } from '../../src/platforms/hack/symbols.js';
 import { getBuiltinDemo } from '../../src/platforms/hack/samples/index.js';
 
 const IGNORE_PROFILE = makeCompileProfile(IllegalAccessMode.IGNORE, false, false, false);
@@ -105,6 +107,87 @@ describe('compiler inspect', () => {
     const bundle = exportRegionsBundleJs('test.asm', IGNORE_PROFILE, [entryInfo, midInfo]);
     expect(bundle).toContain('export function region_pc_0(ram, state)');
     expect(bundle).toContain('export function region_pc_4(ram, state)');
+  });
+
+  it('prevents ROM/RAM label collisions in ASM and adds symbolic JS comments only when enabled', () => {
+    const rom = assembleHackAsm(
+      `
+      (Sys.reboot)
+      @SP
+      M=D
+      @counter
+      M=D
+      @Sys.reboot
+      0;JMP
+      `,
+      'collision.asm',
+    );
+    const syms = buildRomSymbolTable(rom);
+    const analysis = analyzeRom(rom.instructions, rom.instructions.length);
+    const { structured } = compileRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      0,
+      IGNORE_PROFILE,
+    );
+    const directPlain = emitJsRegion(structured, analysis, IGNORE_PROFILE);
+
+    const plainInfo = inspectRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      0,
+      IGNORE_PROFILE,
+      {
+        includeComments: false,
+        labelByPc: syms.labelByPc,
+        aSymbolByPc: syms.aSymbolByPc,
+        ramCommentByAddr: syms.ramCommentByAddr,
+      },
+    );
+    expect(plainInfo.jsSource).toBe(directPlain.source);
+    expect(plainInfo.hackAsm).toContain('@SP [0]');
+    expect(plainInfo.hackAsm).toContain('@counter [16]');
+    expect(plainInfo.hackAsm).toContain('@Sys.reboot [0]');
+    expect(plainInfo.hackAsm).not.toContain('00000: @Sys.reboot');
+
+    const commentInfo = inspectRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      0,
+      IGNORE_PROFILE,
+      {
+        includeComments: true,
+        labelByPc: syms.labelByPc,
+        aSymbolByPc: syms.aSymbolByPc,
+        ramCommentByAddr: syms.ramCommentByAddr,
+      },
+    );
+    expect(commentInfo.jsSource).toContain('// SP');
+    expect(commentInfo.jsSource).toContain('// counter');
+
+    // Binary .hack synthetic labels appear in ASM block header and operand.
+    const binLines = Array.from(rom.instructions, (w) => w.toString(2).padStart(16, '0'));
+    const hackRom = parseHackBinary(binLines.join('\n'), 'collision.hack');
+    const hackSyms = buildRomSymbolTable(hackRom);
+    const hackAnalysis = analyzeRom(hackRom.instructions, hackRom.instructions.length);
+    const hackInfo = inspectRegion(
+      hackRom.instructions,
+      hackRom.instructions.length,
+      hackAnalysis,
+      0,
+      IGNORE_PROFILE,
+      {
+        includeComments: true,
+        labelByPc: hackSyms.labelByPc,
+        aSymbolByPc: hackSyms.aSymbolByPc,
+        ramCommentByAddr: hackSyms.ramCommentByAddr,
+      },
+    );
+    expect(hackInfo.hackAsm).toContain('(L_0)');
+    expect(hackInfo.hackAsm).toContain('@L_0 [0]');
   });
 
   it('fuses threaded trampolines, folds state[3] into one write, and continues into resolved targets', () => {

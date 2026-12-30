@@ -28,6 +28,11 @@ describe('assembler', () => {
     expect(rom.symbols.get('my$var.1')).toBe(16);
     expect(rom.symbols.get('RETURN$ADDR$0')).toBe(5);
     expect(rom.labelByPc.get(0)).toBe('Sys.reboot');
+    expect(rom.aSymbolByPc?.get(0)).toBe('SP');
+    expect(rom.aSymbolByPc?.get(2)).toBe('my$var.1');
+    expect(rom.aSymbolByPc?.get(5)).toBe('RETURN$ADDR$0');
+    expect(rom.ramSymbolByAddr?.get(0)).toBe('SP');
+    expect(rom.ramSymbolByAddr?.get(16)).toBe('my$var.1');
   });
 
   it('rejects duplicate labels and out-of-range constants', () => {

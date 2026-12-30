@@ -22,6 +22,7 @@ import {
 } from '../src/engine/memory/memoryLayout.js';
 import { assembleHackAsm } from '../src/platforms/hack/assembler.js';
 import { parseHackBinary, type HackRomImage } from '../src/platforms/hack/loader.js';
+import { buildRomSymbolTable } from '../src/platforms/hack/symbols.js';
 import { BUILTIN_DEMOS, getBuiltinDemo } from '../src/platforms/hack/samples/index.js';
 
 type DumpStage = 'asm' | 'raw-ir' | 'opt-ir' | 'structured' | 'js' | 'wat' | 'all';
@@ -238,6 +239,7 @@ function formatSingleInspection(item: RegionInspection, stage: DumpStage): strin
 function main(): void {
   const args = parseCliArgs(process.argv.slice(2));
   const rom = loadTargetRom(args.romSpec);
+  const symbols = buildRomSymbolTable(rom);
   const analysis = analyzeRom(rom.instructions, rom.instructions.length);
   const profile = makeCompileProfile(
     args.illegalAccessMode,
@@ -253,21 +255,28 @@ function main(): void {
       ? [args.pc]
       : analysis.priorityEntryPcs.filter((p) => p < rom.instructions.length);
 
+  const inspectOpts = {
+    includeComments: args.comments,
+    labelByPc: symbols.labelByPc,
+    aSymbolByPc: symbols.aSymbolByPc,
+    ramCommentByAddr: symbols.ramCommentByAddr,
+  };
   const inspections = entryPcs.map((entryPc) =>
-    inspectRegion(rom.instructions, rom.instructions.length, analysis, entryPc, profile, {
-      includeComments: args.comments,
-      labelByPc: rom.labelByPc,
-    }),
+    inspectRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      entryPc,
+      profile,
+      inspectOpts,
+    ),
   );
 
   const output =
     args.stage === 'js' && args.pc === null
       ? exportRegionsBundleJs(rom.name, profile, inspections)
       : args.stage === 'wat' && args.pc === null
-        ? exportRegionsBundleWat(rom.name, profile, inspections, {
-            includeComments: args.comments,
-            labelByPc: rom.labelByPc,
-          })
+        ? exportRegionsBundleWat(rom.name, profile, inspections, inspectOpts)
         : inspections.map((item) => formatSingleInspection(item, args.stage)).join('\n\n');
 
   if (args.outFile) {

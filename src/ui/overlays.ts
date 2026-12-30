@@ -28,6 +28,7 @@ import type { DisplayMetrics } from '../engine/runtime/runtimeHost.js';
 import type { LiveVramHudState } from '../engine/runtime/statsCollector.js';
 import { disassemble } from '../platforms/hack/isa.js';
 import type { HackRomImage } from '../platforms/hack/loader.js';
+import { disassembleAtPc, type RomSymbolTable } from '../platforms/hack/symbols.js';
 import { formatFullBuildVersion, formatShortBuildVersion, getBuildInfo } from '../version.js';
 import { requireElement } from './dom.js';
 
@@ -674,6 +675,7 @@ export class HudOverlayController {
     observedPhysWidth?: number | null,
     observedPhysHeight?: number | null,
     warningLog?: WarningLogSnapshot,
+    symbols?: RomSymbolTable | null,
   ): void {
     if (!this.cpuHud.hidden) {
       setText(
@@ -681,7 +683,11 @@ export class HudOverlayController {
         this.radix === 'dec' ? String(snap.regPc) : formatHackWord(snap.regPc, this.radix),
       );
       setText(this.opcodeEl, formatHackWord(snap.currentOpcode, this.radix));
-      setText(this.asmEl, disassemble(snap.currentOpcode, rom?.labelByPc));
+      const asmText =
+        rom && snap.regPc >= 0 && snap.regPc < rom.instructions.length
+          ? disassembleAtPc(rom.instructions, snap.regPc, symbols)
+          : disassemble(snap.currentOpcode);
+      setText(this.asmEl, asmText);
       setText(this.aEl, formatHackWord(snap.regA, this.radix));
       setText(this.dEl, formatHackWord(snap.regD, this.radix));
       setText(this.mEl, snap.regMValid ? formatHackWord(snap.regM, this.radix) : 'OOB');

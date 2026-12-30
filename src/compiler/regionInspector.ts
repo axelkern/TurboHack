@@ -9,6 +9,7 @@
 
 import { IllegalAccessMode } from '../engine/memory/memoryLayout.js';
 import { disassemble } from '../platforms/hack/isa.js';
+import { resolveFallbackJumpSymbolAtPc } from '../platforms/hack/symbols.js';
 import { type RegionPlan, type RomStaticAnalysis } from './analyzer/staticAnalyzer.js';
 import type { ExitTarget, IrOp, IrRegion, IrTerm, PcRange } from './ir/ssaIr.js';
 import { emitJsRegion } from './js/jsEmitter.js';
@@ -29,6 +30,8 @@ export interface ExitTargetInfo {
 export interface InspectRegionOptions {
   readonly includeComments?: boolean;
   readonly labelByPc?: ReadonlyMap<number, string>;
+  readonly aSymbolByPc?: ReadonlyMap<number, string>;
+  readonly ramCommentByAddr?: ReadonlyMap<number, string>;
   readonly useTailCalls?: boolean;
 }
 
@@ -135,6 +138,7 @@ export function formatHackAsmForPlan(
   rom: Uint16Array,
   plan: RegionPlan,
   labelByPc?: ReadonlyMap<number, string>,
+  aSymbolByPc?: ReadonlyMap<number, string>,
 ): string {
   const lines: string[] = [];
   for (const spec of plan.blocks) {
@@ -149,7 +153,10 @@ export function formatHackAsmForPlan(
         lines.push(`(${lbl})`);
       }
       const instr = rom[pc] ?? 0;
-      const asm = disassemble(instr, labelByPc);
+      const sym = aSymbolByPc
+        ? aSymbolByPc.get(pc)
+        : resolveFallbackJumpSymbolAtPc(rom, pc, labelByPc);
+      const asm = disassemble(instr, sym);
       lines.push(`  ${String(pc).padStart(5, '0')}: ${asm}`);
     }
   }
@@ -414,6 +421,8 @@ export function inspectRegion(
 ): RegionInspection {
   const pc = entryPc & 0x7fff;
   const labelByPc = options?.labelByPc;
+  const aSymbolByPc = options?.aSymbolByPc;
+  const ramCommentByAddr = options?.ramCommentByAddr;
   const {
     plan,
     optimizedIr,
@@ -432,6 +441,7 @@ export function inspectRegion(
   const emitted = emitJsRegion(structured, analysis, profile, {
     includeComments: options?.includeComments,
     labelByPc,
+    ramCommentByAddr,
   });
 
   const useTailCalls = options?.useTailCalls ?? detectWasmCapabilities().tailCall;
@@ -444,6 +454,7 @@ export function inspectRegion(
   const watSource = disassembleWasmToWat(wasmBytes, {
     includeComments: options?.includeComments,
     labelByPc,
+    ramCommentByAddr,
   });
 
   const instrCount = plan.blocks.reduce((sum, b) => sum + (b.endPc - b.startPc), 0);
@@ -461,7 +472,7 @@ export function inspectRegion(
     coveredPcs: structured.coveredPcs,
     exitTargets: collectDirectExitTargets(structured.body, labelByPc),
     structured,
-    hackAsm: formatHackAsmForPlan(rom, plan, labelByPc),
+    hackAsm: formatHackAsmForPlan(rom, plan, labelByPc, aSymbolByPc),
     rawIr,
     optimizedIr: optIrText,
     structuredIr,
@@ -521,6 +532,7 @@ export function exportRegionsBundleWat(
   options?: {
     readonly includeComments?: boolean;
     readonly labelByPc?: ReadonlyMap<number, string>;
+    readonly ramCommentByAddr?: ReadonlyMap<number, string>;
     readonly useTailCalls?: boolean;
     readonly killsA?: Uint8Array;
     readonly killsD?: Uint8Array;
@@ -557,6 +569,7 @@ export function exportRegionsBundleWat(
     disassembleWasmToWat(bytes, {
       includeComments: options?.includeComments,
       labelByPc: options?.labelByPc,
+      ramCommentByAddr: options?.ramCommentByAddr,
     }),
   );
   return headerLines.join('\n');

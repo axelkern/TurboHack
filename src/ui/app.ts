@@ -39,6 +39,7 @@ import {
   parsePasteScript,
 } from '../platforms/hack/keyboard.js';
 import { parseHackBinary, type HackRomImage } from '../platforms/hack/loader.js';
+import { buildRomSymbolTable, type RomSymbolTable } from '../platforms/hack/symbols.js';
 import { BUILTIN_DEMOS, getBuiltinDemo } from '../platforms/hack/samples/index.js';
 import {
   clampDisplayBackingSize,
@@ -257,6 +258,7 @@ export class TurboHackApp {
   private statsPanel: StatsPanelController | null = null;
 
   private currentRom: HackRomImage | null = null;
+  private currentSymbols: RomSymbolTable | null = null;
   private isRunning = false;
   private cpuHudVisible = false;
   private statusHudVisible = false;
@@ -392,6 +394,7 @@ export class TurboHackApp {
     this.pluginsPanel = new PluginsPanelController({
       onChange: (config) => {
         this.host?.setPluginsConfig(config);
+        this.rebuildCurrentSymbols();
         this.persistSettingsIfOptedIn();
       },
       onOpenSettings: () => {
@@ -1625,6 +1628,7 @@ export class TurboHackApp {
       this.syncHostClockMeasurement();
       this.pluginsPanel?.applyConfig(settings.plugins);
       this.host?.setPluginsConfig(settings.plugins);
+      this.rebuildCurrentSymbols();
 
       this.syncResetControls();
       this.applyDisplayStyle(settings.displayStyle);
@@ -1961,8 +1965,19 @@ export class TurboHackApp {
     }
   }
 
+  private rebuildCurrentSymbols(): void {
+    if (!this.currentRom) {
+      this.currentSymbols = null;
+      this.jitInspector?.setSymbols(null);
+      return;
+    }
+    this.currentSymbols = buildRomSymbolTable(this.currentRom, this.pluginsPanel?.getConfig());
+    this.jitInspector?.setSymbols(this.currentSymbols);
+  }
+
   private async commitLoadedRom(rom: HackRomImage, autoStart: boolean): Promise<void> {
     this.currentRom = rom;
+    this.currentSymbols = buildRomSymbolTable(rom, this.pluginsPanel?.getConfig());
     this.lastHostClockSeq = 0;
     this.statsCollector.onRomLoaded();
     this.statsPanel?.setRomName(rom.name);
@@ -1979,7 +1994,7 @@ export class TurboHackApp {
     this.statsPanel?.clearFreqUnits();
     this.statsPanel?.render();
     await this.host?.loadRom(rom.instructions, autoStart);
-    this.jitInspector?.onRomLoaded(rom);
+    this.jitInspector?.onRomLoaded(rom, this.currentSymbols);
     if (this.committedPasteConfig.persistentOnReset) {
       this.committedPasteConfig = { ...this.committedPasteConfig, persistentOnReset: false };
       this.pastePersistent.checked = false;
@@ -2187,6 +2202,7 @@ export class TurboHackApp {
       this.observedPhysWidth,
       this.observedPhysHeight,
       this.statusHudVisible ? this.host?.getWarningLog() : undefined,
+      this.currentSymbols,
     );
     this.jitInspector?.setCurrentPc(snap.regPc);
   }

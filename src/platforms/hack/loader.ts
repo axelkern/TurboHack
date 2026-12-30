@@ -20,6 +20,8 @@ export interface HackRomImage {
   readonly initialRam?: readonly InitialRamSegment[];
   readonly symbols: ReadonlyMap<string, number>;
   readonly labelByPc: ReadonlyMap<number, string>;
+  readonly aSymbolByPc?: ReadonlyMap<number, string>;
+  readonly ramSymbolByAddr?: ReadonlyMap<number, string>;
   readonly sourceLineByPc: ReadonlyMap<number, number>;
   readonly sourceLines: readonly string[];
 }

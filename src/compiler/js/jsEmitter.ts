@@ -64,6 +64,7 @@ export interface JsEmitResult {
 export interface JsEmitOptions {
   readonly includeComments?: boolean;
   readonly labelByPc?: ReadonlyMap<number, string>;
+  readonly ramCommentByAddr?: ReadonlyMap<number, string>;
   readonly profileIndirectExits?: boolean;
   readonly reportGuardFallback?: boolean;
   readonly onWarn?: (code: number, pc: number, addr: number) => void;
@@ -98,6 +99,7 @@ interface ActivePromotedLoopEntry {
     readonly slot: number;
     readonly written: boolean;
     readonly addrExpr: string;
+    readonly ramAddr?: number;
   }[];
 }
 
@@ -521,6 +523,12 @@ export function emitJsRegion(
 ): JsEmitResult {
   const includeComments = options?.includeComments === true;
   const labelByPc = options?.labelByPc;
+  const ramCommentByAddr = options?.ramCommentByAddr;
+  const ramNote = (addr: number): string => {
+    if (!includeComments || !ramCommentByAddr) return '';
+    const sym = ramCommentByAddr.get(addr);
+    return sym ? ` // ${sym}` : '';
+  };
   const profileIndirectExits = options?.profileIndirectExits === true;
   const reportGuardFallback = options?.reportGuardFallback !== false;
   const isStopMode = profile.illegalAccessMode === IllegalAccessMode.STOP;
@@ -627,12 +635,12 @@ export function emitJsRegion(
       lines.push(`let v${id} = 0;`);
     }
   }
-  const emitValAssign = (dst: ValId, expr: string, indent: string): void => {
+  const emitValAssign = (dst: ValId, expr: string, indent: string, comment = ''): void => {
     if (stats.hasDispatchLoop && stats.crossBlockVals.has(dst)) {
-      lines.push(`${indent}v${dst} = ${expr};`);
+      lines.push(`${indent}v${dst} = ${expr};${comment}`);
     } else {
       declaredVals.add(dst);
-      lines.push(`${indent}const v${dst} = ${expr};`);
+      lines.push(`${indent}const v${dst} = ${expr};${comment}`);
     }
   };
   const guardRamVars = new Map<number, string>();
@@ -675,7 +683,9 @@ export function emitJsRegion(
       if (!entry || entry.depth < minDepth) break;
       for (const s of entry.slots) {
         if (s.written) {
-          lines.push(`${indent}ram[${s.addrExpr}] = __m${s.slot};`);
+          lines.push(
+            `${indent}ram[${s.addrExpr}] = __m${s.slot};${s.ramAddr !== undefined ? ramNote(s.ramAddr) : ''}`,
+          );
         }
       }
     }
@@ -1401,11 +1411,11 @@ export function emitJsRegion(
               }
               break;
             }
-            emitValAssign(op.dst, `ram[${c}]`, indent);
+            emitValAssign(op.dst, `ram[${c}]`, indent, ramNote(c));
           } else if (c !== null) {
             if (pluginsEnabled && c > HACK_KBD_ADDR) {
               const mr = `_mr${nextMmioTmp++}`;
-              lines.push(`${indent}let ${mr} = mmioRead(${c});`);
+              lines.push(`${indent}let ${mr} = mmioRead(${c});${ramNote(c)}`);
               lines.push(`${indent}if (${mr} === ${MMIO_UNMAPPED}) {`);
               if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
                 lines.push(`${indent}  ${mr} = ram[${c & 0xffff}];`);
@@ -1438,7 +1448,7 @@ export function emitJsRegion(
               lines.push(`${indent}}`);
               emitValAssign(op.dst, mr, indent);
             } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
-              emitValAssign(op.dst, `ram[${c & 0xffff}]`, indent);
+              emitValAssign(op.dst, `ram[${c & 0xffff}]`, indent, ramNote(c & 0xffff));
             } else if (isWarnMode) {
               lines.push(
                 `${indent}state[${StateIndex.WARNINGS}] = (state[${StateIndex.WARNINGS}] + 1) | 0;`,
@@ -1446,7 +1456,7 @@ export function emitJsRegion(
               lines.push(
                 `${indent}onWarn(${ErrorCode.ILLEGAL_RAM_READ}, ${op.warnPc ?? 0}, ${c});`,
               );
-              emitValAssign(op.dst, `ram[${c & 0xffff}]`, indent);
+              emitValAssign(op.dst, `ram[${c & 0xffff}]`, indent, ramNote(c & 0xffff));
             } else {
               flushPendingVramWrites();
               if (op.fault) {
@@ -1541,7 +1551,7 @@ export function emitJsRegion(
           const c = op.constAddr;
           const valExpr = getBinding(op.val).expr;
           if (c !== null && c >= 0 && c < HACK_KBD_ADDR) {
-            lines.push(`${indent}ram[${c}] = ${valExpr};`);
+            lines.push(`${indent}ram[${c}] = ${valExpr};${ramNote(c)}`);
             if (profile.countVramWrites && op.regionTag === 'VRAM_CONST') {
               pendingVramWrites++;
             }
@@ -1549,7 +1559,7 @@ export function emitJsRegion(
           } else if (c !== null) {
             if (pluginsEnabled && c > HACK_KBD_ADDR) {
               const mw = `_mw${nextMmioTmp++}`;
-              lines.push(`${indent}const ${mw} = mmioWrite(${c}, ${valExpr});`);
+              lines.push(`${indent}const ${mw} = mmioWrite(${c}, ${valExpr});${ramNote(c)}`);
               if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
                 lines.push(`${indent}if (${mw} === ${MmioWriteResult.UNMAPPED}) {`);
                 lines.push(`${indent}  ram[${c & 0xffff}] = ${valExpr};`);
@@ -1578,7 +1588,7 @@ export function emitJsRegion(
                 lines.push(`${indent}}`);
               }
             } else if (profile.illegalAccessMode === IllegalAccessMode.IGNORE) {
-              lines.push(`${indent}ram[${c & 0xffff}] = ${valExpr};`);
+              lines.push(`${indent}ram[${c & 0xffff}] = ${valExpr};${ramNote(c & 0xffff)}`);
               guardRamVars.delete(c & 0xffff);
             } else if (isWarnMode) {
               lines.push(
@@ -1746,12 +1756,15 @@ export function emitJsRegion(
           readonly slot: number;
           readonly written: boolean;
           readonly addrExpr: string;
+          readonly ramAddr?: number;
         }[] = [];
         if (node.promotedSlots && node.promotedSlots.length > 0) {
           for (const s of node.promotedSlots) {
             let addrExpr: string;
+            let constRamAddr: number | undefined;
             if (s.kind === 'ConstRam') {
               addrExpr = String(s.ramAddr);
+              constRamAddr = s.ramAddr;
             } else {
               const gVar = guardBaseVars.get(s.ramAddr);
               if (!gVar) {
@@ -1766,9 +1779,16 @@ export function emitJsRegion(
                 addrExpr = aVar;
               }
             }
-            lines.push(`${indent}${s.written ? 'let' : 'const'} __m${s.slot} = ram[${addrExpr}];`);
+            lines.push(
+              `${indent}${s.written ? 'let' : 'const'} __m${s.slot} = ram[${addrExpr}];${constRamAddr !== undefined ? ramNote(constRamAddr) : ''}`,
+            );
             promotedSlotWritten.set(s.slot, s.written);
-            loopSlots.push({ slot: s.slot, written: s.written, addrExpr });
+            loopSlots.push({
+              slot: s.slot,
+              written: s.written,
+              addrExpr,
+              ...(constRamAddr !== undefined ? { ramAddr: constRamAddr } : {}),
+            });
           }
           activePromotedLoops.push({ label: node.label, depth: loopDepth, slots: loopSlots });
         }
@@ -2030,7 +2050,7 @@ export function emitJsRegion(
           if (chk.kind === 'Range') {
             const gVar = `__g${nextGuardTmp++}`;
             rangeVars.set(chk.ramAddr, gVar);
-            lines.push(`${indent}const ${gVar} = ram[${chk.ramAddr}];`);
+            lines.push(`${indent}const ${gVar} = ram[${chk.ramAddr}];${ramNote(chk.ramAddr)}`);
           }
         }
         const conds = node.checks.map((chk) => {

@@ -27,6 +27,7 @@ import {
 export interface DisassembleWasmOptions {
   readonly includeComments?: boolean;
   readonly labelByPc?: ReadonlyMap<number, string>;
+  readonly ramCommentByAddr?: ReadonlyMap<number, string>;
 }
 
 interface FuncType {
@@ -236,7 +237,10 @@ function formatLimits(reader: WasmByteReader): string {
   return (flags & 0x02) !== 0 ? `${min} ${max} shared` : `${min} ${max}`;
 }
 
-function annotateMemoryOffset(offset: number): string {
+function annotateMemoryOffset(
+  offset: number,
+  ramCommentByAddr?: ReadonlyMap<number, string>,
+): string {
   const scratch = SCRATCH_NAMES.get(offset);
   if (scratch) {
     return scratch;
@@ -245,7 +249,8 @@ function annotateMemoryOffset(offset: number): string {
     return 'KBD (RAM[24576])';
   }
   if (offset === RAM_OFFSET) {
-    return 'RAM[0] / RAM base';
+    const sym = ramCommentByAddr?.get(0);
+    return sym ? `RAM[0] (${sym}) / RAM base` : 'RAM[0] / RAM base';
   }
   const ramEnd = RAM_OFFSET + RAM_PADDED_WORDS * 2;
   if (offset > RAM_OFFSET && offset < ramEnd && ((offset - RAM_OFFSET) & 1) === 0) {
@@ -253,7 +258,8 @@ function annotateMemoryOffset(offset: number): string {
     if (word >= VRAM_WORD_OFFSET && word < VRAM_WORD_OFFSET + VRAM_WORDS) {
       return `VRAM[${word - VRAM_WORD_OFFSET}] (RAM[${word}])`;
     }
-    return `RAM[${word}]`;
+    const sym = ramCommentByAddr?.get(word);
+    return sym ? `RAM[${word}] (${sym})` : `RAM[${word}]`;
   }
   return '';
 }
@@ -311,6 +317,7 @@ export function disassembleWasmToWat(bytes: Uint8Array, options?: DisassembleWas
 
   const includeComments = options?.includeComments === true;
   const labelByPc = options?.labelByPc;
+  const ramCommentByAddr = options?.ramCommentByAddr;
 
   const types: FuncType[] = [];
   const funcImports: FuncImport[] = [];
@@ -543,11 +550,14 @@ export function disassembleWasmToWat(bytes: Uint8Array, options?: DisassembleWas
         : `${idx}`;
 
     let depth = 0;
+    let lastConstI32: number | null = null;
     const indent = (d: number): string => '    ' + '  '.repeat(Math.max(0, d));
 
     while (br.remaining > 0) {
       const opOffset = br.pos;
       const op = br.readByte();
+      const prevConstI32 = lastConstI32;
+      lastConstI32 = null;
 
       if (op === 0x0b) {
         // end
@@ -592,7 +602,20 @@ export function disassembleWasmToWat(bytes: Uint8Array, options?: DisassembleWas
         const calleePc = entryPcByFuncIdx.get(calleeIdx);
         const calleeLabel =
           includeComments && calleePc !== undefined ? labelByPc?.get(calleePc) : undefined;
-        lines.push(`${indent(depth)}${kw} ${target}${calleeLabel ? ` ;; ${calleeLabel}` : ''}`);
+        let mmioNote = '';
+        if (
+          includeComments &&
+          !calleeLabel &&
+          target === '$env.mmioRead' &&
+          prevConstI32 !== null
+        ) {
+          const sym = ramCommentByAddr?.get(prevConstI32);
+          if (sym) {
+            mmioNote = `${sym} (RAM[${prevConstI32}])`;
+          }
+        }
+        const comment = calleeLabel ?? mmioNote;
+        lines.push(`${indent(depth)}${kw} ${target}${comment ? ` ;; ${comment}` : ''}`);
         continue;
       }
       if (op === 0x11 || op === 0x13) {
@@ -613,7 +636,9 @@ export function disassembleWasmToWat(bytes: Uint8Array, options?: DisassembleWas
         continue;
       }
       if (op === 0x41) {
-        lines.push(`${indent(depth)}i32.const ${br.readSleb128()}`);
+        const val = br.readSleb128();
+        lastConstI32 = val;
+        lines.push(`${indent(depth)}i32.const ${val}`);
         continue;
       }
 
@@ -624,7 +649,7 @@ export function disassembleWasmToWat(bytes: Uint8Array, options?: DisassembleWas
         const args: string[] = [];
         if (offset !== 0) args.push(`offset=${offset}`);
         if (alignLog2 !== memSpec.naturalAlign) args.push(`align=${1 << alignLog2}`);
-        const note = includeComments ? annotateMemoryOffset(offset) : '';
+        const note = includeComments ? annotateMemoryOffset(offset, ramCommentByAddr) : '';
         lines.push(
           `${indent(depth)}${memSpec.mnemonic}${args.length > 0 ? ` ${args.join(' ')}` : ''}${note ? ` ;; ${note}` : ''}`,
         );

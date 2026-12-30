@@ -332,10 +332,13 @@ export function isARead(opcode: number): boolean {
 }
 
 /** Disassembles a 16-bit Hack opcode into canonical Hack assembly text. */
-export function disassemble(opcode: number, symbolByAddress?: ReadonlyMap<number, string>): string {
+export function disassemble(
+  opcode: number,
+  symbolOrMap?: string | ReadonlyMap<number, string>,
+): string {
   const u16 = opcode & HACK_WORD_MASK;
   if ((u16 & HACK_INSTR_C_BIT) === 0) {
-    const label = symbolByAddress?.get(u16);
+    const label = typeof symbolOrMap === 'string' ? symbolOrMap : symbolOrMap?.get(u16);
     return label ? `@${label} [${u16}]` : `@${u16}`;
   }
 

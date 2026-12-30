@@ -90,13 +90,46 @@ describe('wasmDisassembler', () => {
     const ignoreWat = disassembleWasmToWat(ignoreBytes, {
       includeComments: true,
       labelByPc: rom.labelByPc,
+      ramCommentByAddr: new Map([
+        [0, 'SP'],
+        [16, 'counter'],
+      ]),
     });
     expect(ignoreWat).toContain('$region_pc_0');
     expect(ignoreWat).not.toContain('$env.onWarn');
     expect(ignoreWat).not.toContain('$env.mmioRead');
-    expect(ignoreWat).toContain(';; RAM[0]');
+    expect(ignoreWat).toContain(';; RAM[0] (SP) / RAM base');
     expect(ignoreWat).toContain(';; VRAM[0] (RAM[16384])');
     expect(ignoreWat).toContain(';; KBD (RAM[24576])');
+
+    // Active plugin MMIO comment on call $env.mmioRead.
+    const pluginProfComment = makeCompileProfile(
+      IllegalAccessMode.IGNORE,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+    );
+    const pluginRegComment = compileRegion(
+      rom.instructions,
+      rom.instructions.length,
+      analysis,
+      0,
+      pluginProfComment,
+    );
+    const pluginWatComment = disassembleWasmToWat(
+      emitWasmRegionBatch(
+        [{ entryPc: 0, structured: pluginRegComment.structured, profile: pluginProfComment }],
+        { isSharedMemory: false, useTailCalls: true },
+      ),
+      {
+        includeComments: true,
+        ramCommentByAddr: new Map([[24600, 'RTC+0 Year']]),
+      },
+    );
+    expect(pluginWatComment).toContain('call $env.mmioRead ;; RTC+0 Year (RAM[24600])');
 
     // Warn mode imports and calls $env.onWarn.
     const warnProf = makeCompileProfile(IllegalAccessMode.WARN, false, false, false);

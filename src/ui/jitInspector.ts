@@ -22,6 +22,7 @@ import { makeCompileProfile, type CompileProfile } from '../compiler/profile.js'
 import { IllegalAccessMode } from '../engine/memory/memoryLayout.js';
 import type { RuntimeHost } from '../engine/runtime/runtimeHost.js';
 import type { HackRomImage } from '../platforms/hack/loader.js';
+import { buildRomSymbolTable, type RomSymbolTable } from '../platforms/hack/symbols.js';
 import { requireElement } from './dom.js';
 import { renderHighlightedCode, type HighlightLanguage } from './syntaxHighlight.js';
 
@@ -72,6 +73,7 @@ export class JitInspectorController {
   private readonly exportBtn = requireElement('btn-jit-export') as HTMLButtonElement;
 
   private currentRom: HackRomImage | null = null;
+  private symbols: RomSymbolTable | null = null;
   private analysis: RomStaticAnalysis | null = null;
   private visible = false;
   private currentPc = 0;
@@ -112,8 +114,9 @@ export class JitInspectorController {
   }
 
   /** Re-runs static analysis on a newly loaded ROM and refreshes the inspector if visible. */
-  onRomLoaded(rom: HackRomImage): void {
+  onRomLoaded(rom: HackRomImage, symbols?: RomSymbolTable): void {
     this.currentRom = rom;
+    this.symbols = symbols ?? buildRomSymbolTable(rom);
     this.analysis = analyzeRom(rom.instructions, rom.instructions.length);
     this.customRequestedPcs.clear();
     this.compiledEntries = [];
@@ -121,6 +124,16 @@ export class JitInspectorController {
     this.selectedEntryPc = rom.instructions.length > 0 ? 0 : null;
     if (this.visible) {
       void this.refresh();
+    }
+  }
+
+  /** Updates context-aware symbol tables (e.g. when MMIO plugin addresses change). */
+  setSymbols(symbols: RomSymbolTable | null): void {
+    this.symbols = symbols;
+    if (this.visible && this.currentRom && this.analysis) {
+      this.rebuildCatalog();
+      this.renderRegionList();
+      this.inspectSelectedRegion();
     }
   }
 
@@ -219,7 +232,8 @@ export class JitInspectorController {
       } else if (this.currentRom) {
         // Resolve symbol label if typed into search box.
         const upper = raw.toLowerCase();
-        for (const [pc, lbl] of this.currentRom.labelByPc) {
+        const labelMap = this.symbols?.labelByPc ?? this.currentRom.labelByPc;
+        for (const [pc, lbl] of labelMap) {
           if (lbl.toLowerCase() === upper) {
             this.inspectPc(pc);
             return;
@@ -392,9 +406,10 @@ export class JitInspectorController {
       for (const b of plan.blocks) {
         for (let pc = b.startPc; pc < b.endPc; pc++) coveredPcs.push(pc);
       }
+      const labelMap = this.symbols?.labelByPc ?? rom.labelByPc;
       entries.push({
         entryPc,
-        label: rom.labelByPc.get(entryPc) ?? null,
+        label: labelMap.get(entryPc) ?? null,
         isLoop: plan.isLoopRegion,
         isDynamic: plan.blocks.some((b) => b.staticBlockId === null),
         blockCount: plan.blocks.length,
@@ -521,7 +536,9 @@ export class JitInspectorController {
       this.activeProfile,
       {
         includeComments: this.commentsCheckbox.checked,
-        labelByPc: this.currentRom.labelByPc,
+        labelByPc: this.symbols?.labelByPc ?? this.currentRom.labelByPc,
+        aSymbolByPc: this.symbols?.aSymbolByPc,
+        ramCommentByAddr: this.symbols?.ramCommentByAddr,
       },
     );
 
@@ -620,7 +637,9 @@ export class JitInspectorController {
 
     const opts = {
       includeComments: this.commentsCheckbox.checked,
-      labelByPc: this.currentRom.labelByPc,
+      labelByPc: this.symbols?.labelByPc ?? this.currentRom.labelByPc,
+      aSymbolByPc: this.symbols?.aSymbolByPc,
+      ramCommentByAddr: this.symbols?.ramCommentByAddr,
     };
 
     const inspections: RegionInspection[] = [];
