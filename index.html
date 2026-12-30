@@ -293,9 +293,22 @@
                 </dd>
                 <dt>JIT Quantum</dt>
                 <dd id="hud-poll-cycles">—</dd>
-                <dt>Screen Updates</dt>
-                <dd id="hud-screen-updates">0/s</dd>
-                <dt>Full Screens/s</dt>
+                <dt
+                  title="Host VSync frames with ≥1 changed pixel triggering a GPU upload out of display refresh rate"
+                >
+                  Changed Frames
+                </dt>
+                <dd
+                  id="hud-screen-updates"
+                  title="Host VSync frames with ≥1 changed pixel triggering a GPU upload out of display refresh rate"
+                >
+                  0 / 0 fps
+                </dd>
+                <dt
+                  title="Emulated Hack CPU VRAM write throughput (8,192 16-px words = 1 full screen)"
+                >
+                  VRAM Writes
+                </dt>
                 <dd id="hud-full-screens">Off</dd>
                 <dt>OS DPR</dt>
                 <dd id="hud-dpr">1.00</dd>
@@ -703,6 +716,66 @@
                     <td data-row="runTime" data-col="manual">—</td>
                   </tr>
                 </tbody>
+                <tbody id="stats-vram-group" hidden>
+                  <tr class="stats-group-row">
+                    <th scope="row" colspan="7">
+                      <span class="stats-group-head">
+                        <span>VRAM</span>
+                        <button
+                          id="btn-stats-vram-unit"
+                          type="button"
+                          class="hud-mini-btn"
+                          aria-label="w/s — switch VRAM display unit to full screens per second"
+                          title="Switch VRAM unit between words/s (w/s) and full screens/s (scr/s; 8,192 words = 1 screen)"
+                        >
+                          w/s
+                        </button>
+                      </span>
+                    </th>
+                  </tr>
+                  <tr>
+                    <th
+                      scope="row"
+                      title="Emulated VRAM write rate (8,192 16-px words = 1 full screen)"
+                    >
+                      VRAM Rate
+                    </th>
+                    <td data-row="vramRate" data-col="last1s">—</td>
+                    <td data-row="vramRate" data-col="trim5s">—</td>
+                    <td data-row="vramRate" data-col="sinceChange">—</td>
+                    <td data-row="vramRate" data-col="sinceReset">—</td>
+                    <td data-row="vramRate" data-col="rom">—</td>
+                    <td data-row="vramRate" data-col="manual">—</td>
+                  </tr>
+                  <tr>
+                    <th
+                      scope="row"
+                      title="Highest 1 s sliding VRAM write rate in scope (excluding KBD idle)"
+                    >
+                      Peak VRAM
+                    </th>
+                    <td data-row="peakVram" data-col="last1s">—</td>
+                    <td data-row="peakVram" data-col="trim5s">—</td>
+                    <td data-row="peakVram" data-col="sinceChange">—</td>
+                    <td data-row="peakVram" data-col="sinceReset">—</td>
+                    <td data-row="peakVram" data-col="rom">—</td>
+                    <td data-row="peakVram" data-col="manual">—</td>
+                  </tr>
+                  <tr class="stats-vram-total-row">
+                    <th
+                      scope="row"
+                      title="Cumulative 16-bit VRAM words written (or equivalent full screens)"
+                    >
+                      VRAM Writes
+                    </th>
+                    <td data-row="vramWrites" data-col="last1s">—</td>
+                    <td data-row="vramWrites" data-col="trim5s">—</td>
+                    <td data-row="vramWrites" data-col="sinceChange">—</td>
+                    <td data-row="vramWrites" data-col="sinceReset">—</td>
+                    <td data-row="vramWrites" data-col="rom">—</td>
+                    <td data-row="vramWrites" data-col="manual">—</td>
+                  </tr>
+                </tbody>
               </table>
             </div>
 
@@ -969,7 +1042,7 @@
           </label>
           <label class="checkbox-row">
             <input id="opt-vram-telemetry" type="checkbox" />
-            <span>Count VRAM writes (enables Full Screens/s metric)</span>
+            <span>Count VRAM writes (enables VRAM Writes telemetry)</span>
           </label>
           <label class="checkbox-row">
             <input id="opt-caps-lock" type="checkbox" />

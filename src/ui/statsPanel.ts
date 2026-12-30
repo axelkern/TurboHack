@@ -22,8 +22,12 @@ import {
   formatFrequency,
   formatFrequencyWithUnit,
   formatPeakFrequency,
+  formatVramCount,
+  formatVramDualRate,
+  formatVramRate,
   resolveStableFrequencyUnit,
   type FrequencyUnit,
+  type VramDisplayUnit,
 } from './overlays.js';
 import { StatsChartsController } from './statsCharts.js';
 
@@ -36,6 +40,7 @@ export interface StatsPanelLayoutPrefs {
   readonly bottomHeightPx: number;
   readonly rightWidthPx: number;
   readonly autoHostProbe: boolean;
+  readonly vramUnit: VramDisplayUnit;
 }
 
 /** Options wiring `StatsPanelController` into the application shell. */
@@ -68,7 +73,10 @@ export type StatsRowId =
   | 'activeExec'
   | 'throttledSleep'
   | 'kbdIdle'
-  | 'runTime';
+  | 'runTime'
+  | 'vramRate'
+  | 'peakVram'
+  | 'vramWrites';
 
 const ALL_ROWS: readonly StatsRowId[] = [
   'effectiveHz',
@@ -80,7 +88,12 @@ const ALL_ROWS: readonly StatsRowId[] = [
   'throttledSleep',
   'kbdIdle',
   'runTime',
+  'vramRate',
+  'peakVram',
+  'vramWrites',
 ];
+
+const VRAM_ROWS: ReadonlySet<StatsRowId> = new Set(['vramRate', 'peakVram', 'vramWrites']);
 
 const CALIBRATE_COOLDOWN_MS = 300;
 
@@ -105,6 +118,7 @@ export function formatStatsCellValue(
   col: StatsScopeId,
   s: StatsScopeSummary,
   formatStableHz: (key: string, hz: number) => string,
+  vramUnit: VramDisplayUnit = 'words',
 ): string {
   switch (row) {
     case 'effectiveHz':
@@ -131,6 +145,17 @@ export function formatStatsCellValue(
       return s.runTimeMs > 0 ? formatStatsDuration(s.kbdIdleMs, s.runTimeMs, true) : '—';
     case 'runTime':
       return s.runTimeMs > 0 ? formatStatsDuration(s.runTimeMs, s.runTimeMs, false) : '—';
+    case 'vramRate':
+      if (s.vramWritesPerSec > 0) return formatVramRate(s.vramWritesPerSec, vramUnit);
+      if (s.vramRunTimeMs > 0) return formatVramRate(0, vramUnit);
+      return '—';
+    case 'peakVram':
+      if (col === 'last1s') return '—';
+      return s.peakVramWritesPerSec > 0 ? formatVramRate(s.peakVramWritesPerSec, vramUnit) : '—';
+    case 'vramWrites':
+      return s.vramRunTimeMs > 0 || s.vramWrites > 0n
+        ? formatVramCount(s.vramWrites, vramUnit)
+        : '—';
   }
 }
 
@@ -210,6 +235,23 @@ function formatCellTooltip(
       ? 'Highest 1 s wall frequency in the current 5 s window'
       : 'Highest 1 s sliding emulation speed (or full run if < 1 s, ≥ 50 ms), excluding KBD idle';
   }
+  if (row === 'vramRate' && (s.vramWritesPerSec > 0 || s.vramRunTimeMs > 0)) {
+    const desc =
+      col === 'last1s' || col === 'trim5s'
+        ? 'Live 1 s wall VRAM write rate including KBD idle'
+        : 'Average VRAM write rate over VRAM-counted execution time (excluding KBD idle)';
+    return `${formatVramDualRate(s.vramWritesPerSec)}\n${desc} · 8,192 words = 1 full screen`;
+  }
+  if (row === 'peakVram' && col !== 'last1s' && s.peakVramWritesPerSec > 0) {
+    const desc =
+      col === 'trim5s'
+        ? 'Highest 1 s wall VRAM write rate in the current 5 s window'
+        : 'Highest 1 s sliding VRAM write rate (or full run if < 1 s, ≥ 50 ms), excluding KBD idle';
+    return `${formatVramDualRate(s.peakVramWritesPerSec)}\n${desc}`;
+  }
+  if (row === 'vramWrites' && (s.vramRunTimeMs > 0 || s.vramWrites > 0n)) {
+    return `${s.vramWrites.toLocaleString('en-US')} words (${formatVramCount(s.vramWrites, 'screens')}; 8,192 words = 1 full screen)`;
+  }
   return '';
 }
 
@@ -232,6 +274,8 @@ export class StatsPanelController {
   private readonly closeBtn = requireElement('btn-stats-close') as HTMLButtonElement;
   private readonly resetManualBtn = requireElement('btn-stats-reset-manual') as HTMLButtonElement;
   private readonly tableEl = requireElement('stats-table');
+  private readonly vramGroupEl = requireElement('stats-vram-group');
+  private readonly vramUnitBtn = requireElement('btn-stats-vram-unit') as HTMLButtonElement;
 
   private readonly charts: StatsChartsController;
   private readonly cells = new Map<string, HTMLElement>();
@@ -244,6 +288,7 @@ export class StatsPanelController {
   private bottomHeightPx = 310;
   private rightWidthPx = 540;
   private autoHostProbe = true;
+  private vramUnit: VramDisplayUnit = 'words';
   private uiTimerId: number | null = null;
   private calibratingUntilMs = 0;
   private calibrateCooldownTimerId: number | null = null;
@@ -262,6 +307,7 @@ export class StatsPanelController {
     });
 
     this.indexTableElements();
+    this.syncVramUnitButton();
     this.applyDockAndSize();
     this.bindEvents();
   }
@@ -283,6 +329,7 @@ export class StatsPanelController {
       bottomHeightPx: this.bottomHeightPx,
       rightWidthPx: this.rightWidthPx,
       autoHostProbe: this.autoHostProbe,
+      vramUnit: this.vramUnit,
     };
   }
 
@@ -292,6 +339,8 @@ export class StatsPanelController {
     this.bottomHeightPx = clamp(prefs.bottomHeightPx, MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
     this.rightWidthPx = clamp(prefs.rightWidthPx, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
     this.autoHostProbe = prefs.autoHostProbe;
+    this.vramUnit = prefs.vramUnit === 'screens' ? 'screens' : 'words';
+    this.syncVramUnitButton();
     this.autoHostCheckbox.checked = prefs.autoHostProbe;
     this.opts.collector.setAutoHostProbeEnabled(prefs.autoHostProbe);
     this.applyDockAndSize();
@@ -372,12 +421,14 @@ export class StatsPanelController {
       return formatFrequencyWithUnit(hz, next);
     };
 
+    this.vramGroupEl.hidden = !view.vramEnabled;
     for (const row of ALL_ROWS) {
+      if (!view.vramEnabled && VRAM_ROWS.has(row)) continue;
       for (const col of ALL_COLUMNS) {
         const cell = this.cells.get(`${row}:${col}`);
         if (!cell) continue;
         const summary = view.scopes[col];
-        const text = formatStatsCellValue(row, col, summary, formatStableHz);
+        const text = formatStatsCellValue(row, col, summary, formatStableHz, this.vramUnit);
         setCell(cell, text, formatCellTooltip(row, col, summary, view));
         const isHostRow = row === 'hostClock' || row === 'hostPerGuest';
         const showHeld = text !== '—' && (isHeld || (isHostRow && !view.hostClockLive));
@@ -419,6 +470,20 @@ export class StatsPanelController {
         }
       }
     }
+  }
+
+  private syncVramUnitButton(): void {
+    const isWords = this.vramUnit === 'words';
+    const label = isWords ? 'w/s' : 'scr/s';
+    if (this.vramUnitBtn.textContent !== label) {
+      this.vramUnitBtn.textContent = label;
+    }
+    this.vramUnitBtn.setAttribute(
+      'aria-label',
+      isWords
+        ? 'w/s — switch VRAM display unit to full screens per second'
+        : 'scr/s — switch VRAM display unit to words per second',
+    );
   }
 
   private applyDockAndSize(): void {
@@ -501,6 +566,17 @@ export class StatsPanelController {
       this.clearFreqUnits(['manual']);
       this.render();
       this.opts.onAnnounce('Reset Manual statistics column.');
+    });
+    this.vramUnitBtn.addEventListener('click', () => {
+      this.vramUnit = this.vramUnit === 'words' ? 'screens' : 'words';
+      this.syncVramUnitButton();
+      this.render(false);
+      this.opts.onPrefsChange();
+      this.opts.onAnnounce(
+        this.vramUnit === 'words'
+          ? 'VRAM unit switched to words per second.'
+          : 'VRAM unit switched to full screens per second.',
+      );
     });
     this.dockBtn.addEventListener('click', () => {
       this.dock = this.dock === 'bottom' ? 'right' : 'bottom';

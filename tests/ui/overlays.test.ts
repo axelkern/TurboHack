@@ -16,6 +16,7 @@ import type { StatsScopeSummary } from '../../src/engine/runtime/statsCollector.
 import { formatStatsCellValue } from '../../src/ui/statsPanel.js';
 import {
   classifyPacedSpeed,
+  formatChangedFrames,
   formatCompiledCoverageTooltip,
   formatCycleCount,
   formatCycleCountTooltip,
@@ -31,9 +32,13 @@ import {
   formatHostCyclesPerGuest,
   formatHostCyclesPerGuestTooltip,
   formatHudPeakFrequency,
+  formatHudVramTooltip,
   formatPeakFrequency,
   formatPeakFrequencyTooltip,
   formatSafepointQuantum,
+  formatVramCount,
+  formatVramDualRate,
+  formatVramRate,
   formatWarningBadge,
   formatWarningCount,
   frequencyUnitForHz,
@@ -48,15 +53,85 @@ describe('overlay formatters', () => {
     expect(formatDisplayFps(0)).toBe('0 fps');
   });
 
-  it('formats status-bar FPS tooltips with changed frames and optional Full Screens/s', () => {
-    expect(formatDisplayFpsTooltip(60, 14, null)).toBe(
-      'Display refresh: 60 fps (14 changed frames/s)',
+  it('formats status-bar FPS tooltips with changed frames and optional VRAM rate/peak', () => {
+    expect(formatDisplayFpsTooltip(60, 14, null)).toBe('Display: 14 / 60 changed frames/s');
+    expect(
+      formatDisplayFpsTooltip(60, 60, {
+        liveWordsPerSec: 12_400,
+        peakSinceResetWordsPerSec: 18_200,
+        hasData: true,
+      }),
+    ).toBe(
+      'Display: 60 / 60 changed frames/s · VRAM: 12.4k w/s (1.51 scr/s) · Peak: 18.2k w/s (2.22 scr/s)',
     );
-    expect(formatDisplayFpsTooltip(60, 60, 42.34)).toBe(
-      'Display refresh: 60 fps (60 changed frames/s · Full Screens/s: 42.3/s)',
-    );
+    expect(
+      formatDisplayFpsTooltip(60, 0, {
+        liveWordsPerSec: 0,
+        peakSinceResetWordsPerSec: 0,
+        hasData: false,
+      }),
+    ).toBe('Display: 0 / 60 changed frames/s · VRAM: — · Peak: —');
     expect(formatDisplayFpsTooltip(0, 0, null)).toBe('Display paused (0 fps)');
-    expect(formatDisplayFpsTooltip(0, 0, 0)).toBe('Display paused (0 fps · Full Screens/s: 0.0/s)');
+    expect(
+      formatDisplayFpsTooltip(0, 0, {
+        liveWordsPerSec: 8_192,
+        peakSinceResetWordsPerSec: 16_384,
+        hasData: true,
+      }),
+    ).toBe('Display paused (0 fps) · VRAM: 8.2k w/s (1.00 scr/s) · Peak: 16.4k w/s (2.00 scr/s)');
+  });
+
+  it('formats Changed Frames and dual-unit VRAM throughput/count helpers', () => {
+    expect(formatChangedFrames(18, 60)).toBe('18 / 60 fps');
+    expect(formatChangedFrames(0, 0)).toBe('0 / 0 fps');
+
+    expect(formatVramRate(0, 'words')).toBe('0 w/s');
+    expect(formatVramRate(0.5, 'words')).toBe('0.5 w/s');
+    expect(formatVramRate(842, 'words')).toBe('842 w/s');
+    expect(formatVramRate(999.6, 'words')).toBe('1.0k w/s');
+    expect(formatVramRate(12_400, 'words')).toBe('12.4k w/s');
+    expect(formatVramRate(346_850, 'words')).toBe('347k w/s');
+    expect(formatVramRate(5_000_000_000, 'words')).toBe('5.00G w/s');
+
+    expect(formatVramRate(0, 'screens')).toBe('0.00 scr/s');
+    expect(formatVramRate(10, 'screens')).toBe('<0.01 scr/s');
+    expect(formatVramRate(842, 'screens')).toBe('0.10 scr/s');
+    expect(formatVramRate(12_400, 'screens')).toBe('1.51 scr/s');
+    expect(formatVramRate(346_850, 'screens')).toBe('42.3 scr/s');
+
+    expect(formatVramDualRate(842)).toBe('842 w/s · 0.10 scr/s');
+    expect(formatVramDualRate(12_400)).toBe('12.4k w/s · 1.51 scr/s');
+
+    expect(formatVramCount(16_384n, 'words')).toBe('16,384');
+    expect(formatVramCount(16_384n, 'screens')).toBe('2.00 scr');
+    expect(formatVramCount(10n, 'screens')).toBe('<0.01 scr');
+
+    expect(
+      formatHudVramTooltip({
+        enabled: false,
+        hasData: false,
+        liveWordsPerSec: 0,
+        seq: 0,
+        peakSinceResetWordsPerSec: 0,
+        peakForRomWordsPerSec: 0,
+        sinceResetAvgWordsPerSec: 0,
+        sinceResetWrites: 0n,
+      }),
+    ).toContain('Count VRAM writes');
+
+    const tip = formatHudVramTooltip({
+      enabled: true,
+      hasData: true,
+      liveWordsPerSec: 12_400,
+      seq: 3,
+      peakSinceResetWordsPerSec: 18_200,
+      peakForRomWordsPerSec: 24_576,
+      sinceResetAvgWordsPerSec: 10_000,
+      sinceResetWrites: 24_576n,
+    });
+    expect(tip).toContain('Peak (since reset): 18.2k w/s (2.22 scr/s)');
+    expect(tip).toContain('ROM peak: 24.6k w/s (3.00 scr/s)');
+    expect(tip).toContain('Total: 24,576 words (3.00 scr)');
   });
 
   it('formats clock frequencies across Hz, kHz, MHz, and GHz scales', () => {
@@ -258,11 +333,11 @@ describe('overlay formatters', () => {
     );
   });
 
-  it('formats Stats table peakHz cells identically to Status Bar formatPeakFrequency', () => {
+  it('formats Stats table peakHz and VRAM cells consistently in words and screens units', () => {
     const stickyMhz = (_key: string, hz: number): string => formatFrequencyWithUnit(hz, 'MHz');
-    const makeSummary = (peakHz: number): StatsScopeSummary => ({
+    const makeSummary = (overrides: Partial<StatsScopeSummary> = {}): StatsScopeSummary => ({
       effectiveHz: 0,
-      peakHz,
+      peakHz: 0,
       hostClockHz: 0,
       hostClockLowConfidence: false,
       hostClockRatioMilli: 0,
@@ -272,19 +347,72 @@ describe('overlay formatters', () => {
       throttledSleepMs: 0,
       kbdIdleMs: 0,
       runTimeMs: 1_000,
+      vramWrites: 0n,
+      vramWritesPerSec: 0,
+      peakVramWritesPerSec: 0,
+      vramRunTimeMs: 0,
       isMaxMode: true,
+      ...overrides,
     });
 
-    expect(formatStatsCellValue('peakHz', 'last1s', makeSummary(950_000_000), stickyMhz)).toBe('—');
-    expect(formatStatsCellValue('peakHz', 'sinceReset', makeSummary(0), stickyMhz)).toBe('—');
-    expect(formatStatsCellValue('peakHz', 'sinceReset', makeSummary(950_000_000), stickyMhz)).toBe(
-      formatPeakFrequency(950_000_000),
+    expect(
+      formatStatsCellValue('peakHz', 'last1s', makeSummary({ peakHz: 950_000_000 }), stickyMhz),
+    ).toBe('—');
+    expect(
+      formatStatsCellValue('peakHz', 'sinceReset', makeSummary({ peakHz: 0 }), stickyMhz),
+    ).toBe('—');
+    expect(
+      formatStatsCellValue('peakHz', 'sinceReset', makeSummary({ peakHz: 950_000_000 }), stickyMhz),
+    ).toBe(formatPeakFrequency(950_000_000));
+    expect(
+      formatStatsCellValue(
+        'peakHz',
+        'sinceReset',
+        makeSummary({ peakHz: 1_050_000_000 }),
+        stickyMhz,
+      ),
+    ).toBe(formatPeakFrequency(1_050_000_000));
+    expect(
+      formatStatsCellValue('peakHz', 'rom', makeSummary({ peakHz: 1_050_000_000 }), stickyMhz),
+    ).toBe('1.05 GHz');
+
+    // Uncounted vs counted zero vs active VRAM scopes.
+    expect(formatStatsCellValue('vramRate', 'sinceReset', makeSummary(), stickyMhz, 'words')).toBe(
+      '—',
     );
     expect(
-      formatStatsCellValue('peakHz', 'sinceReset', makeSummary(1_050_000_000), stickyMhz),
-    ).toBe(formatPeakFrequency(1_050_000_000));
-    expect(formatStatsCellValue('peakHz', 'rom', makeSummary(1_050_000_000), stickyMhz)).toBe(
-      '1.05 GHz',
+      formatStatsCellValue(
+        'vramRate',
+        'last1s',
+        makeSummary({ vramRunTimeMs: 1_000 }),
+        stickyMhz,
+        'words',
+      ),
+    ).toBe('0 w/s');
+    const vramActive = makeSummary({
+      vramWrites: 16_384n,
+      vramWritesPerSec: 12_400,
+      peakVramWritesPerSec: 16_384,
+      vramRunTimeMs: 1_000,
+    });
+    expect(formatStatsCellValue('vramRate', 'sinceReset', vramActive, stickyMhz, 'words')).toBe(
+      '12.4k w/s',
+    );
+    expect(formatStatsCellValue('vramRate', 'sinceReset', vramActive, stickyMhz, 'screens')).toBe(
+      '1.51 scr/s',
+    );
+    expect(formatStatsCellValue('peakVram', 'last1s', vramActive, stickyMhz, 'words')).toBe('—');
+    expect(formatStatsCellValue('peakVram', 'sinceReset', vramActive, stickyMhz, 'words')).toBe(
+      '16.4k w/s',
+    );
+    expect(formatStatsCellValue('peakVram', 'sinceReset', vramActive, stickyMhz, 'screens')).toBe(
+      '2.00 scr/s',
+    );
+    expect(formatStatsCellValue('vramWrites', 'sinceReset', vramActive, stickyMhz, 'words')).toBe(
+      '16,384',
+    );
+    expect(formatStatsCellValue('vramWrites', 'sinceReset', vramActive, stickyMhz, 'screens')).toBe(
+      '2.00 scr',
     );
   });
 });

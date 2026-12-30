@@ -1378,6 +1378,32 @@ dialog::backdrop {
   border-block-end: 0;
 }
 
+.stats-table tbody:not([hidden]) ~ tbody:not([hidden]) .stats-group-row th {
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.stats-vram-total-row th,
+.stats-vram-total-row td {
+  border-block-end: 0;
+}
+
+.stats-group-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.stats-group-head .hud-mini-btn {
+  min-block-size: 18px;
+  min-inline-size: 28px;
+  padding-inline: 0.3rem;
+  font-size: 0.66rem;
+  line-height: 1;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 600;
+}
+
 .stats-table td.is-held {
   color: var(--status-warn-fg);
   font-style: italic;

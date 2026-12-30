@@ -6,7 +6,8 @@
  * (`Last 1s` / `5s Trim` / `Since Change` / `Since Reset` / `ROM` / `Manual`), pre-start `Ready`
  * gating, and CSV export formatting.
  * Public API: StatsScopeId, StatsScopeSummary, StatsHistoryPoint, StatsViewSnapshot,
- * UnifiedPeakFrequencyState, LiveSlidingSpeedState, STATS_SUB_BUCKET_MS, STATS_BUCKET_MS,
+ * UnifiedPeakFrequencyState, LiveSlidingSpeedState, LiveSlidingVramState,
+ * UnifiedPeakVramState, LiveVramHudState, STATS_SUB_BUCKET_MS, STATS_BUCKET_MS,
  * STATS_MIN_PEAK_MS, STATS_TRIM_WINDOW, STATS_HISTORY_CAPACITY, computeTrimmedMean(),
  * formatStatsDuration(), formatStatsHostCycles(), formatStatsCsv(), StatsCollector.
  * Usage: const stats = new StatsCollector(); stats.onSnapshot(snap, performance.now(), isThrottled);
@@ -32,6 +33,10 @@ export interface StatsScopeSummary {
   readonly throttledSleepMs: number;
   readonly kbdIdleMs: number;
   readonly runTimeMs: number;
+  readonly vramWrites: bigint;
+  readonly vramWritesPerSec: number;
+  readonly peakVramWritesPerSec: number;
+  readonly vramRunTimeMs: number;
 }
 
 /** One 1-second sample plotted in the Task-Manager-style 60 s history charts. */
@@ -57,6 +62,7 @@ export interface StatsViewSnapshot {
   readonly autoHostProbe: boolean;
   readonly hostClockLive: boolean;
   readonly canCalibrateHost: boolean;
+  readonly vramEnabled: boolean;
   readonly runState: ActualRunStateValue;
 }
 
@@ -71,6 +77,41 @@ export interface LiveSlidingSpeedState {
   readonly hz: number;
   readonly seq: number;
 }
+
+/** Exact 2 Hz sliding 1.0 s VRAM write rate (16-bit words/s). */
+export interface LiveSlidingVramState {
+  readonly wordsPerSec: number;
+  readonly seq: number;
+}
+
+/** Highest unified sliding 1.0 s VRAM write rates observed since reset and for the ROM. */
+export interface UnifiedPeakVramState {
+  readonly peakSinceResetWordsPerSec: number;
+  readonly peakForRomWordsPerSec: number;
+}
+
+/** Unified opt-in VRAM telemetry snapshot consumed by Details HUD and FPS tooltip. */
+export interface LiveVramHudState {
+  readonly enabled: boolean;
+  readonly hasData: boolean;
+  readonly liveWordsPerSec: number;
+  readonly seq: number;
+  readonly peakSinceResetWordsPerSec: number;
+  readonly peakForRomWordsPerSec: number;
+  readonly sinceResetAvgWordsPerSec: number;
+  readonly sinceResetWrites: bigint;
+}
+
+const DISABLED_VRAM_HUD_STATE: LiveVramHudState = Object.freeze({
+  enabled: false,
+  hasData: false,
+  liveWordsPerSec: 0,
+  seq: 0,
+  peakSinceResetWordsPerSec: 0,
+  peakForRomWordsPerSec: 0,
+  sinceResetAvgWordsPerSec: 0,
+  sinceResetWrites: 0n,
+});
 
 /** Sub-bucket duration in milliseconds (`2 Hz` sliding `1.0 s` window resolution). */
 export const STATS_SUB_BUCKET_MS = 500;
@@ -93,6 +134,11 @@ interface SubBucket {
   readonly throttledSleepMs: number;
   readonly kbdIdleMs: number;
   readonly totalWallMs: number;
+  readonly vramWrites: bigint;
+  readonly vramActiveMs: number;
+  readonly vramSleepMs: number;
+  readonly vramKbdMs: number;
+  readonly vramTotalWallMs: number;
   readonly maxActiveMs: number;
   readonly maxCycles: bigint;
   readonly changeMaxActiveMs: number;
@@ -109,6 +155,12 @@ interface CompletedBucket {
   readonly kbdIdleMs: number;
   readonly totalWallMs: number;
   readonly effectiveHz: number;
+  readonly vramWrites: bigint;
+  readonly vramActiveMs: number;
+  readonly vramSleepMs: number;
+  readonly vramKbdMs: number;
+  readonly vramTotalWallMs: number;
+  readonly vramWritesPerSec: number;
   readonly hostClockHz: number;
   readonly hostClockLowConfidence: boolean;
   readonly hostClockRatioMilli: number;
@@ -121,6 +173,11 @@ interface OpenBucketSlice {
   activeMs: number;
   sleepMs: number;
   kbdMs: number;
+  vramWrites: bigint;
+  vramActiveMs: number;
+  vramSleepMs: number;
+  vramKbdMs: number;
+  readonly vramEnabled: boolean;
   isMaxMode: boolean;
   readonly sinceChangeGen: number;
   readonly manualGen: number;
@@ -131,6 +188,11 @@ interface ScopeAccumulator {
   activeExecMs: number;
   throttledSleepMs: number;
   kbdIdleMs: number;
+  vramWrites: bigint;
+  vramActiveMs: number;
+  vramSleepMs: number;
+  vramKbdMs: number;
+  peakVramWritesPerSec: number;
   pairedHostCycles: number;
   pairedActiveMs: number;
   pairedGuestCycles: bigint;
@@ -148,6 +210,11 @@ function createEmptyAccumulator(): ScopeAccumulator {
     activeExecMs: 0,
     throttledSleepMs: 0,
     kbdIdleMs: 0,
+    vramWrites: 0n,
+    vramActiveMs: 0,
+    vramSleepMs: 0,
+    vramKbdMs: 0,
+    peakVramWritesPerSec: 0,
     pairedHostCycles: 0,
     pairedActiveMs: 0,
     pairedGuestCycles: 0n,
@@ -162,6 +229,11 @@ function resetAccumulator(acc: ScopeAccumulator): void {
   acc.activeExecMs = 0;
   acc.throttledSleepMs = 0;
   acc.kbdIdleMs = 0;
+  acc.vramWrites = 0n;
+  acc.vramActiveMs = 0;
+  acc.vramSleepMs = 0;
+  acc.vramKbdMs = 0;
+  acc.peakVramWritesPerSec = 0;
   acc.pairedHostCycles = 0;
   acc.pairedActiveMs = 0;
   acc.pairedGuestCycles = 0n;
@@ -184,6 +256,10 @@ function createEmptySummary(): StatsScopeSummary {
     throttledSleepMs: 0,
     kbdIdleMs: 0,
     runTimeMs: 0,
+    vramWrites: 0n,
+    vramWritesPerSec: 0,
+    peakVramWritesPerSec: 0,
+    vramRunTimeMs: 0,
   };
 }
 
@@ -292,6 +368,15 @@ export function formatStatsCsv(view: StatsViewSnapshot, romName: string): string
   pushRow('Throttled Sleep (ms)', (s) => s.throttledSleepMs.toFixed(1));
   pushRow('KBD Idle (ms)', (s) => s.kbdIdleMs.toFixed(1));
   pushRow('Run Time (ms)', (s) => s.runTimeMs.toFixed(1));
+  if (view.vramEnabled) {
+    pushRow('VRAM Rate (words/s)', (s) =>
+      s.vramWritesPerSec > 0 ? s.vramWritesPerSec.toFixed(1) : '0',
+    );
+    pushRow('Peak VRAM (words/s)', (s) =>
+      s.peakVramWritesPerSec > 0 ? s.peakVramWritesPerSec.toFixed(1) : '0',
+    );
+    pushRow('VRAM Writes (words)', (s) => s.vramWrites.toString());
+  }
   return lines.join('\n');
 }
 
@@ -304,6 +389,11 @@ function summarizeAccumulator(
   const effectiveHz = runningWallMs > 0 ? (Number(acc.cycles) * 1_000) / runningWallMs : 0;
   // Pure monotonic read: returns 0 (rendered as —) until >= 1 s completes, never decreases.
   const peakHz = acc.peakBucketHz;
+  const vramRunTimeMs = acc.vramActiveMs + acc.vramSleepMs + acc.vramKbdMs;
+  const vramRunningWallMs = acc.vramActiveMs + acc.vramSleepMs;
+  const vramWritesPerSec =
+    vramRunningWallMs > 0 ? (Number(acc.vramWrites) * 1_000) / vramRunningWallMs : 0;
+  const peakVramWritesPerSec = acc.peakVramWritesPerSec;
   const hostClockHz =
     includeHostTelemetry && acc.pairedActiveMs > 0
       ? (acc.pairedHostCycles * 1_000) / acc.pairedActiveMs
@@ -325,6 +415,10 @@ function summarizeAccumulator(
     throttledSleepMs: acc.throttledSleepMs,
     kbdIdleMs: acc.kbdIdleMs,
     runTimeMs,
+    vramWrites: acc.vramWrites,
+    vramWritesPerSec,
+    peakVramWritesPerSec,
+    vramRunTimeMs,
   };
 }
 
@@ -344,6 +438,9 @@ export class StatsCollector {
   private pendingPairSub: SubBucket | null = null;
   private live1sHz = 0;
   private live1sSeq = 0;
+  private vramCountingEnabled = false;
+  private live1sVramWordsPerSec = 0;
+  private live1sVramSeq = 0;
   private last1s: CompletedBucket | null = null;
   private recentBuckets: CompletedBucket[] = [];
   private history: StatsHistoryPoint[] = [];
@@ -362,6 +459,7 @@ export class StatsCollector {
   private awaitingNewEpoch = false;
   private awaitedOldEpoch = 0;
   private lastWorkerCycles = 0n;
+  private lastWorkerVramWrites = 0n;
   private lastWorkerActiveMs = 0;
   private lastWorkerSleepMs = 0;
   private lastWorkerKbdMs = 0;
@@ -397,6 +495,15 @@ export class StatsCollector {
   /** Tracks whether periodic Max-mode host-clock probing is enabled by the user. */
   setAutoHostProbeEnabled(enabled: boolean): void {
     this.autoHostProbe = enabled;
+  }
+
+  /** Enables or disables opt-in VRAM write rate telemetry accumulation. */
+  setVramCountingEnabled(enabled: boolean): void {
+    this.vramCountingEnabled = enabled;
+    if (!enabled) {
+      this.live1sVramWordsPerSec = 0;
+      this.live1sVramSeq = 0;
+    }
   }
 
   /** Clears all recorded chart history points. */
@@ -453,7 +560,7 @@ export class StatsCollector {
   onResume(): void {
     this.resetSinceChange();
     this.resetOpenBucket();
-    this.resetSubBucketWindow();
+    this.resetSubBucketWindow(false);
     this.clearLocalParked();
     this.hasStarted = true;
   }
@@ -490,6 +597,40 @@ export class StatsCollector {
     return {
       peakSinceResetHz: summarizeAccumulator(this.scopes.sinceReset, false).peakHz,
       peakForRomHz: summarizeAccumulator(this.scopes.rom, false).peakHz,
+    };
+  }
+
+  /** Returns the latest 2 Hz sliding `1.0 s` VRAM write rate in 16-bit words/s. */
+  getLiveSlidingVram(): LiveSlidingVramState {
+    return { wordsPerSec: this.live1sVramWordsPerSec, seq: this.live1sVramSeq };
+  }
+
+  /** Returns the unified Peak VRAM write rates matching the `Since Reset` and `ROM` cells. */
+  getPeakVramState(): UnifiedPeakVramState {
+    return {
+      peakSinceResetWordsPerSec: this.scopes.sinceReset.peakVramWritesPerSec,
+      peakForRomWordsPerSec: this.scopes.rom.peakVramWritesPerSec,
+    };
+  }
+
+  /** Returns a compact VRAM telemetry snapshot for the Details HUD and Status Bar FPS tooltip. */
+  getLiveVramHudState(): LiveVramHudState {
+    if (!this.vramCountingEnabled) {
+      return DISABLED_VRAM_HUD_STATE;
+    }
+    const sr = this.scopes.sinceReset;
+    const srRunningMs = sr.vramActiveMs + sr.vramSleepMs;
+    const sinceResetAvgWordsPerSec =
+      srRunningMs > 0 ? (Number(sr.vramWrites) * 1_000) / srRunningMs : 0;
+    return {
+      enabled: true,
+      hasData: this.live1sVramSeq > 0,
+      liveWordsPerSec: this.live1sVramWordsPerSec,
+      seq: this.live1sVramSeq,
+      peakSinceResetWordsPerSec: sr.peakVramWritesPerSec,
+      peakForRomWordsPerSec: this.scopes.rom.peakVramWritesPerSec,
+      sinceResetAvgWordsPerSec,
+      sinceResetWrites: sr.vramWrites,
     };
   }
 
@@ -548,11 +689,16 @@ export class StatsCollector {
     }
 
     const dCycles = snap.cycles >= this.lastWorkerCycles ? snap.cycles - this.lastWorkerCycles : 0n;
+    const dVramWrites =
+      this.vramCountingEnabled && snap.vramWrites >= this.lastWorkerVramWrites
+        ? snap.vramWrites - this.lastWorkerVramWrites
+        : 0n;
     const rawActiveMs = Math.max(0, snap.activeExecMs - this.lastWorkerActiveMs);
     const rawSleepMs = Math.max(0, snap.throttledSleepMs - this.lastWorkerSleepMs);
     const rawKbdMs = Math.max(0, snap.kbdIdleMs - this.lastWorkerKbdMs);
 
     this.lastWorkerCycles = snap.cycles;
+    this.lastWorkerVramWrites = snap.vramWrites;
     this.lastWorkerActiveMs = snap.activeExecMs;
     this.lastWorkerSleepMs = snap.throttledSleepMs;
     this.lastWorkerKbdMs = snap.kbdIdleMs;
@@ -569,6 +715,11 @@ export class StatsCollector {
       }
     }
 
+    const vramEnabled = this.vramCountingEnabled;
+    const vramActiveMs = vramEnabled ? rawActiveMs : 0;
+    const vramSleepMs = vramEnabled ? rawSleepMs : 0;
+    const vramKbdMs = vramEnabled ? dKbdMs : 0;
+
     const deltaMaxMode = !isThrottled && rawActiveMs > 0;
     const isSingleStepOnly =
       wasPausedLike &&
@@ -582,15 +733,39 @@ export class StatsCollector {
       isNowRunning && this.lastActualMode !== null && snap.actualMode !== this.lastActualMode;
     const wokeToRunning = isNowRunning && (wasPausedLike || wasWaitingKbd);
     if (modeChangedWhileRunning || wokeToRunning) {
-      this.addDeltas(0n, 0, 0, dKbdMs, false, true);
+      this.addDeltas(0n, 0, 0, dKbdMs, 0n, 0, 0, vramKbdMs, vramEnabled, false, true);
       this.resetSinceChange();
       if (wasPausedLike) {
         this.resetOpenBucket();
-        this.resetSubBucketWindow();
+        this.resetSubBucketWindow(false);
       }
-      this.addDeltas(dCycles, rawActiveMs, rawSleepMs, 0, deltaMaxMode, true);
+      this.addDeltas(
+        dCycles,
+        rawActiveMs,
+        rawSleepMs,
+        0,
+        dVramWrites,
+        vramActiveMs,
+        vramSleepMs,
+        0,
+        vramEnabled,
+        deltaMaxMode,
+        true,
+      );
     } else {
-      this.addDeltas(dCycles, rawActiveMs, rawSleepMs, dKbdMs, deltaMaxMode, !isSingleStepOnly);
+      this.addDeltas(
+        dCycles,
+        rawActiveMs,
+        rawSleepMs,
+        dKbdMs,
+        dVramWrites,
+        vramActiveMs,
+        vramSleepMs,
+        vramKbdMs,
+        vramEnabled,
+        deltaMaxMode,
+        !isSingleStepOnly,
+      );
     }
 
     if (isNowRunning) {
@@ -657,6 +832,7 @@ export class StatsCollector {
       hostClockLive:
         !this.isThrottled && this.autoHostProbe && this.runState === ActualRunState.RUNNING,
       canCalibrateHost: !this.isThrottled && this.runState === ActualRunState.RUNNING,
+      vramEnabled: this.vramCountingEnabled,
       runState: this.runState,
     };
   }
@@ -665,6 +841,7 @@ export class StatsCollector {
     this.hasBaseline = true;
     this.lastStatsEpoch = statsEpoch;
     this.lastWorkerCycles = 0n;
+    this.lastWorkerVramWrites = 0n;
     this.lastWorkerActiveMs = 0;
     this.lastWorkerSleepMs = 0;
     this.lastWorkerKbdMs = 0;
@@ -676,10 +853,14 @@ export class StatsCollector {
     this.sinceChangeGen++;
   }
 
-  private resetSubBucketWindow(): void {
+  private resetSubBucketWindow(clearVramLive = true): void {
     this.subBuckets = [];
     this.pendingPairSub = null;
     this.live1sHz = 0;
+    if (clearVramLive) {
+      this.live1sVramWordsPerSec = 0;
+      this.live1sVramSeq = 0;
+    }
   }
 
   private resetOpenBucket(): void {
@@ -717,7 +898,8 @@ export class StatsCollector {
     if (dt <= 0) return;
 
     this.localKbdPendingMs += dt;
-    this.addDeltas(0n, 0, 0, dt, false, true);
+    const vramEnabled = this.vramCountingEnabled;
+    this.addDeltas(0n, 0, 0, dt, 0n, 0, 0, vramEnabled ? dt : 0, vramEnabled, false, true);
   }
 
   private appendOpenSlice(
@@ -725,6 +907,11 @@ export class StatsCollector {
     activeMs: number,
     sleepMs: number,
     kbdMs: number,
+    vramWrites: bigint,
+    vramActiveMs: number,
+    vramSleepMs: number,
+    vramKbdMs: number,
+    vramEnabled: boolean,
     isMaxMode: boolean,
   ): void {
     const runningMs = activeMs + sleepMs;
@@ -735,10 +922,21 @@ export class StatsCollector {
     // Separate running and KBD-idle segments chronologically so prior active cycles finish
     // in the first bucket instead of bleeding into subsequent WAITING_KBD buckets.
     if (runningMs > 0 || cycles > 0n) {
-      this.pushOrCoalesceSlice(cycles, activeMs, sleepMs, 0, isMaxMode);
+      this.pushOrCoalesceSlice(
+        cycles,
+        activeMs,
+        sleepMs,
+        0,
+        vramWrites,
+        vramActiveMs,
+        vramSleepMs,
+        0,
+        vramEnabled,
+        isMaxMode,
+      );
     }
     if (kbdMs > 0) {
-      this.pushOrCoalesceSlice(0n, 0, 0, kbdMs, false);
+      this.pushOrCoalesceSlice(0n, 0, 0, kbdMs, 0n, 0, 0, vramKbdMs, vramEnabled, false);
     }
   }
 
@@ -747,28 +945,45 @@ export class StatsCollector {
     activeMs: number,
     sleepMs: number,
     kbdMs: number,
+    vramWrites: bigint,
+    vramActiveMs: number,
+    vramSleepMs: number,
+    vramKbdMs: number,
+    vramEnabled: boolean,
     isMaxMode: boolean,
   ): void {
     const tail = this.openSlices[this.openSlices.length - 1];
-    const isKbdOnly = kbdMs > 0 && activeMs === 0 && sleepMs === 0 && cycles === 0n;
+    const isKbdOnly =
+      kbdMs > 0 && activeMs === 0 && sleepMs === 0 && cycles === 0n && vramWrites === 0n;
     if (tail) {
       const tailIsKbdOnly =
-        tail.kbdMs > 0 && tail.activeMs === 0 && tail.sleepMs === 0 && tail.cycles === 0n;
-      if (isKbdOnly && tailIsKbdOnly) {
-        tail.kbdMs += kbdMs;
-        return;
-      }
-      if (
-        !isKbdOnly &&
-        !tailIsKbdOnly &&
-        tail.isMaxMode === isMaxMode &&
-        tail.sinceChangeGen === this.sinceChangeGen &&
-        tail.manualGen === this.manualGen
-      ) {
-        tail.cycles += cycles;
-        tail.activeMs += activeMs;
-        tail.sleepMs += sleepMs;
-        return;
+        tail.kbdMs > 0 &&
+        tail.activeMs === 0 &&
+        tail.sleepMs === 0 &&
+        tail.cycles === 0n &&
+        tail.vramWrites === 0n;
+      // Never coalesce across a VRAM-counting toggle boundary so sub-bucket splits stay exact.
+      if (tail.vramEnabled === vramEnabled) {
+        if (isKbdOnly && tailIsKbdOnly) {
+          tail.kbdMs += kbdMs;
+          tail.vramKbdMs += vramKbdMs;
+          return;
+        }
+        if (
+          !isKbdOnly &&
+          !tailIsKbdOnly &&
+          tail.isMaxMode === isMaxMode &&
+          tail.sinceChangeGen === this.sinceChangeGen &&
+          tail.manualGen === this.manualGen
+        ) {
+          tail.cycles += cycles;
+          tail.activeMs += activeMs;
+          tail.sleepMs += sleepMs;
+          tail.vramWrites += vramWrites;
+          tail.vramActiveMs += vramActiveMs;
+          tail.vramSleepMs += vramSleepMs;
+          return;
+        }
       }
     }
     this.openSlices.push({
@@ -776,6 +991,11 @@ export class StatsCollector {
       activeMs,
       sleepMs,
       kbdMs,
+      vramWrites,
+      vramActiveMs,
+      vramSleepMs,
+      vramKbdMs,
+      vramEnabled,
       isMaxMode,
       sinceChangeGen: this.sinceChangeGen,
       manualGen: this.manualGen,
@@ -787,14 +1007,39 @@ export class StatsCollector {
     activeMs: number,
     sleepMs: number,
     kbdMs: number,
+    vramWrites: bigint,
+    vramActiveMs: number,
+    vramSleepMs: number,
+    vramKbdMs: number,
+    vramEnabled: boolean,
     isMaxMode: boolean,
     addToBucket: boolean,
   ): void {
-    if (cycles === 0n && activeMs === 0 && sleepMs === 0 && kbdMs === 0) {
+    if (
+      cycles === 0n &&
+      activeMs === 0 &&
+      sleepMs === 0 &&
+      kbdMs === 0 &&
+      vramWrites === 0n &&
+      vramActiveMs === 0 &&
+      vramSleepMs === 0 &&
+      vramKbdMs === 0
+    ) {
       return;
     }
     if (addToBucket) {
-      this.appendOpenSlice(cycles, activeMs, sleepMs, kbdMs, isMaxMode);
+      this.appendOpenSlice(
+        cycles,
+        activeMs,
+        sleepMs,
+        kbdMs,
+        vramWrites,
+        vramActiveMs,
+        vramSleepMs,
+        vramKbdMs,
+        vramEnabled,
+        isMaxMode,
+      );
     }
 
     for (const id of CUMULATIVE_SCOPES) {
@@ -803,6 +1048,10 @@ export class StatsCollector {
       acc.activeExecMs += activeMs;
       acc.throttledSleepMs += sleepMs;
       acc.kbdIdleMs += kbdMs;
+      acc.vramWrites += vramWrites;
+      acc.vramActiveMs += vramActiveMs;
+      acc.vramSleepMs += vramSleepMs;
+      acc.vramKbdMs += vramKbdMs;
     }
   }
 
@@ -817,6 +1066,27 @@ export class StatsCollector {
       const acc = this.scopes[id];
       if (hz > acc.peakBucketHz) {
         acc.peakBucketHz = hz;
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  private latchPeakVram(
+    wordsPerSec: number,
+    includeChange: boolean,
+    includeManual: boolean,
+  ): boolean {
+    if (!(wordsPerSec > 0) || !Number.isFinite(wordsPerSec)) {
+      return false;
+    }
+    let updated = false;
+    for (const id of CUMULATIVE_SCOPES) {
+      if (id === 'sinceChange' && !includeChange) continue;
+      if (id === 'manual' && !includeManual) continue;
+      const acc = this.scopes[id];
+      if (wordsPerSec > acc.peakVramWritesPerSec) {
+        acc.peakVramWritesPerSec = wordsPerSec;
         updated = true;
       }
     }
@@ -860,6 +1130,10 @@ export class StatsCollector {
     let activeExecMs = priorSub ? priorSub.activeExecMs : 0;
     let throttledSleepMs = priorSub ? priorSub.throttledSleepMs : 0;
     let kbdIdleMs = priorSub ? priorSub.kbdIdleMs : 0;
+    let vramWrites = priorSub ? priorSub.vramWrites : 0n;
+    let vramActiveMs = priorSub ? priorSub.vramActiveMs : 0;
+    let vramSleepMs = priorSub ? priorSub.vramSleepMs : 0;
+    let vramKbdMs = priorSub ? priorSub.vramKbdMs : 0;
     let sliceMaxActiveMs = 0;
     let sliceMaxCycles = 0n;
     let sliceChangeMaxActiveMs = 0;
@@ -872,6 +1146,10 @@ export class StatsCollector {
       activeExecMs += slice.activeMs;
       throttledSleepMs += slice.sleepMs;
       kbdIdleMs += slice.kbdMs;
+      vramWrites += slice.vramWrites;
+      vramActiveMs += slice.vramActiveMs;
+      vramSleepMs += slice.vramSleepMs;
+      vramKbdMs += slice.vramKbdMs;
       if (slice.sinceChangeGen !== this.sinceChangeGen) {
         pureChange = false;
       }
@@ -895,6 +1173,8 @@ export class StatsCollector {
 
     const runningMs = activeExecMs + throttledSleepMs;
     const totalWallMs = runningMs + kbdIdleMs;
+    const vramRunningMs = vramActiveMs + vramSleepMs;
+    const vramTotalWallMs = vramRunningMs + vramKbdMs;
     if (totalWallMs <= 0 && cycles === 0n) {
       this.subBuckets = [];
       return false;
@@ -906,6 +1186,8 @@ export class StatsCollector {
       const maxActiveMs = (priorSub ? priorSub.maxActiveMs : 0) + sliceMaxActiveMs;
       const maxCycles = (priorSub ? priorSub.maxCycles : 0n) + sliceMaxCycles;
       const effectiveHz = totalWallMs > 0 ? (Number(cycles) * 1_000) / totalWallMs : 0;
+      const vramWritesPerSec =
+        vramTotalWallMs > 0 ? (Number(vramWrites) * 1_000) / vramTotalWallMs : 0;
       const maxBurstHz = maxActiveMs > 0 ? (Number(maxCycles) * 1_000) / maxActiveMs : 0;
 
       const priorHostMs = priorSub && priorSub.hostClockHz > 0 ? priorSub.maxActiveMs : 0;
@@ -943,6 +1225,12 @@ export class StatsCollector {
         kbdIdleMs,
         totalWallMs,
         effectiveHz,
+        vramWrites,
+        vramActiveMs,
+        vramSleepMs,
+        vramKbdMs,
+        vramTotalWallMs,
+        vramWritesPerSec,
         hostClockHz,
         hostClockLowConfidence: this.lastHostClockLowConfidence,
         hostClockRatioMilli: this.lastHostClockRatioMilli,
@@ -970,15 +1258,25 @@ export class StatsCollector {
           totalWallMs,
         );
       }
+      if (vramRunningMs >= STATS_MIN_PEAK_MS && vramWrites > 0n) {
+        this.latchPeakVram((Number(vramWrites) * 1_000) / vramRunningMs, pureChange, pureManual);
+        this.live1sVramWordsPerSec = vramWritesPerSec;
+        this.live1sVramSeq++;
+      } else if (vramTotalWallMs >= STATS_MIN_PEAK_MS) {
+        this.live1sVramWordsPerSec = vramWritesPerSec;
+        this.live1sVramSeq++;
+      }
       return true;
     }
 
     // Case 2: run lasted >= 1.0 s — preserve clean 1.0 s buckets in Last 1s/5s Trim/charts,
-    // and evaluate the trailing 1.0 s sliding window ending at halt/pause for Peak Freq.
+    // and evaluate the trailing 1.0 s sliding window ending at halt/pause for Peak Freq/VRAM.
     let peakUpdated = false;
     if (runningMs >= STATS_MIN_PEAK_MS && totalWallMs < STATS_BUCKET_MS) {
       let trailCycles = cycles;
       let trailRunningMs = runningMs;
+      let trailVramWrites = vramWrites;
+      let trailVramRunningMs = vramRunningMs;
       let trailPureChange = pureChange;
       let trailPureManual = pureManual;
       let needPriorMs = STATS_BUCKET_MS - totalWallMs;
@@ -992,12 +1290,21 @@ export class StatsCollector {
         const takeCycles = BigInt(Math.round(Number(sub.cycles) * takeFrac));
         trailCycles += takeCycles <= sub.cycles ? takeCycles : sub.cycles;
         trailRunningMs += (sub.activeExecMs + sub.throttledSleepMs) * takeFrac;
+        const takeVram = BigInt(Math.round(Number(sub.vramWrites) * takeFrac));
+        trailVramWrites += takeVram <= sub.vramWrites ? takeVram : sub.vramWrites;
+        trailVramRunningMs += (sub.vramActiveMs + sub.vramSleepMs) * takeFrac;
         needPriorMs -= sub.totalWallMs * takeFrac;
       }
 
       if (trailRunningMs >= STATS_MIN_PEAK_MS && trailCycles > 0n) {
         const trailActiveHz = (Number(trailCycles) * 1_000) / trailRunningMs;
         peakUpdated = this.latchPeakHz(trailActiveHz, trailPureChange, trailPureManual);
+      }
+      if (trailVramRunningMs >= STATS_MIN_PEAK_MS && trailVramWrites > 0n) {
+        const trailVramRate = (Number(trailVramWrites) * 1_000) / trailVramRunningMs;
+        if (this.latchPeakVram(trailVramRate, trailPureChange, trailPureManual)) {
+          peakUpdated = true;
+        }
       }
     }
 
@@ -1034,6 +1341,11 @@ export class StatsCollector {
         head.kbdMs *= keepFrac;
         const keptCycles = BigInt(Math.round(Number(head.cycles) * keepFrac));
         head.cycles = keptCycles <= head.cycles ? keptCycles : head.cycles;
+        head.vramActiveMs *= keepFrac;
+        head.vramSleepMs *= keepFrac;
+        head.vramKbdMs *= keepFrac;
+        const keptVram = BigInt(Math.round(Number(head.vramWrites) * keepFrac));
+        head.vramWrites = keptVram <= head.vramWrites ? keptVram : head.vramWrites;
         remaining = 0;
       }
     }
@@ -1062,6 +1374,10 @@ export class StatsCollector {
       let emitSleep = 0;
       let emitKbd = 0;
       let emitCycles = 0n;
+      let emitVramWrites = 0n;
+      let emitVramActive = 0;
+      let emitVramSleep = 0;
+      let emitVramKbd = 0;
       let emitMaxActiveMs = 0;
       let emitMaxCycles = 0n;
       let emitChangeMaxActiveMs = 0;
@@ -1088,6 +1404,10 @@ export class StatsCollector {
           emitSleep += head.sleepMs;
           emitKbd += head.kbdMs;
           emitCycles += head.cycles;
+          emitVramWrites += head.vramWrites;
+          emitVramActive += head.vramActiveMs;
+          emitVramSleep += head.vramSleepMs;
+          emitVramKbd += head.vramKbdMs;
           if (head.isMaxMode) {
             emitMaxActiveMs += head.activeMs;
             emitMaxCycles += head.cycles;
@@ -1106,16 +1426,30 @@ export class StatsCollector {
           const rawPartCycles = BigInt(Math.round(Number(head.cycles) * frac));
           const partCycles =
             rawPartCycles < 0n ? 0n : rawPartCycles > head.cycles ? head.cycles : rawPartCycles;
+          const partVramActive = Math.min(head.vramActiveMs, head.vramActiveMs * frac);
+          const partVramSleep = Math.min(head.vramSleepMs, head.vramSleepMs * frac);
+          const partVramKbd = Math.min(head.vramKbdMs, head.vramKbdMs * frac);
+          const rawPartVram = BigInt(Math.round(Number(head.vramWrites) * frac));
+          const partVram =
+            rawPartVram < 0n ? 0n : rawPartVram > head.vramWrites ? head.vramWrites : rawPartVram;
 
           head.activeMs = Math.max(0, head.activeMs - partActive);
           head.sleepMs = Math.max(0, head.sleepMs - partSleep);
           head.kbdMs = Math.max(0, head.kbdMs - partKbd);
           head.cycles -= partCycles;
+          head.vramActiveMs = Math.max(0, head.vramActiveMs - partVramActive);
+          head.vramSleepMs = Math.max(0, head.vramSleepMs - partVramSleep);
+          head.vramKbdMs = Math.max(0, head.vramKbdMs - partVramKbd);
+          head.vramWrites -= partVram;
 
           emitActive += partActive;
           emitSleep += partSleep;
           emitKbd += partKbd;
           emitCycles += partCycles;
+          emitVramActive += partVramActive;
+          emitVramSleep += partVramSleep;
+          emitVramKbd += partVramKbd;
+          emitVramWrites += partVram;
           if (head.isMaxMode) {
             emitMaxActiveMs += partActive;
             emitMaxCycles += partCycles;
@@ -1136,6 +1470,11 @@ export class StatsCollector {
         throttledSleepMs: emitSleep,
         kbdIdleMs: emitKbd,
         totalWallMs: emitActive + emitSleep + emitKbd,
+        vramWrites: emitVramWrites,
+        vramActiveMs: emitVramActive,
+        vramSleepMs: emitVramSleep,
+        vramKbdMs: emitVramKbd,
+        vramTotalWallMs: emitVramActive + emitVramSleep + emitVramKbd,
         maxActiveMs: emitMaxActiveMs,
         maxCycles: emitMaxCycles,
         changeMaxActiveMs: emitChangeMaxActiveMs,
@@ -1163,16 +1502,33 @@ export class StatsCollector {
           this.live1sHz = slidingEffectiveHz;
           this.live1sSeq++;
 
+          const pureCurrentChange =
+            s0.pureSinceChangeGen === this.sinceChangeGen &&
+            s1.pureSinceChangeGen === this.sinceChangeGen;
+          const pureCurrentManual =
+            s0.pureManualGen === this.manualGen && s1.pureManualGen === this.manualGen;
+
           const slidingRunningMs =
             s0.activeExecMs + s0.throttledSleepMs + s1.activeExecMs + s1.throttledSleepMs;
           if (slidingRunningMs >= STATS_MIN_PEAK_MS && slidingCycles > 0n) {
             const slidingActiveHz = (Number(slidingCycles) * 1_000) / slidingRunningMs;
-            const pureCurrentChange =
-              s0.pureSinceChangeGen === this.sinceChangeGen &&
-              s1.pureSinceChangeGen === this.sinceChangeGen;
-            const pureCurrentManual =
-              s0.pureManualGen === this.manualGen && s1.pureManualGen === this.manualGen;
             this.latchPeakHz(slidingActiveHz, pureCurrentChange, pureCurrentManual);
+          }
+
+          const slidingVramWallMs = s0.vramTotalWallMs + s1.vramTotalWallMs;
+          const slidingVramWrites = s0.vramWrites + s1.vramWrites;
+          if (slidingVramWallMs >= STATS_MIN_PEAK_MS) {
+            this.live1sVramWordsPerSec = (Number(slidingVramWrites) * 1_000) / slidingVramWallMs;
+            this.live1sVramSeq++;
+          }
+          const slidingVramRunningMs =
+            s0.vramActiveMs + s0.vramSleepMs + s1.vramActiveMs + s1.vramSleepMs;
+          if (slidingVramRunningMs >= STATS_MIN_PEAK_MS && slidingVramWrites > 0n) {
+            this.latchPeakVram(
+              (Number(slidingVramWrites) * 1_000) / slidingVramRunningMs,
+              pureCurrentChange,
+              pureCurrentManual,
+            );
           }
         }
       }
@@ -1191,11 +1547,18 @@ export class StatsCollector {
         const pairSleep = p0.throttledSleepMs + p1.throttledSleepMs;
         const pairKbd = p0.kbdIdleMs + p1.kbdIdleMs;
         const pairTotalMs = pairActive + pairSleep + pairKbd;
+        const pairVramWrites = p0.vramWrites + p1.vramWrites;
+        const pairVramActive = p0.vramActiveMs + p1.vramActiveMs;
+        const pairVramSleep = p0.vramSleepMs + p1.vramSleepMs;
+        const pairVramKbd = p0.vramKbdMs + p1.vramKbdMs;
+        const pairVramTotalMs = pairVramActive + pairVramSleep + pairVramKbd;
         const pairMaxActiveMs = p0.maxActiveMs + p1.maxActiveMs;
         const pairMaxCycles = p0.maxCycles + p1.maxCycles;
 
         // Live wall frequency includes KBD idle so pure WAITING_KBD buckets emit 0 Hz.
         const effectiveHz = pairTotalMs > 0 ? (Number(pairCycles) * 1_000) / pairTotalMs : 0;
+        const vramWritesPerSec =
+          pairVramTotalMs > 0 ? (Number(pairVramWrites) * 1_000) / pairVramTotalMs : 0;
         const maxBurstHz =
           pairMaxActiveMs > 0 ? (Number(pairMaxCycles) * 1_000) / pairMaxActiveMs : 0;
 
@@ -1229,6 +1592,12 @@ export class StatsCollector {
           kbdIdleMs: pairKbd,
           totalWallMs: pairTotalMs,
           effectiveHz,
+          vramWrites: pairVramWrites,
+          vramActiveMs: pairVramActive,
+          vramSleepMs: pairVramSleep,
+          vramKbdMs: pairVramKbd,
+          vramTotalWallMs: pairVramTotalMs,
+          vramWritesPerSec,
           hostClockHz,
           hostClockLowConfidence: this.lastHostClockLowConfidence,
           hostClockRatioMilli: this.lastHostClockRatioMilli,
@@ -1278,9 +1647,13 @@ export class StatsCollector {
     let throttledSleepMs = 0;
     let kbdIdleMs = 0;
     let totalWallMs = 0;
+    let vramWrites = 0n;
+    let vramRunTimeMs = 0;
     let maxBucketHz = 0;
+    let maxBucketVramRate = 0;
     let anyMaxMode = false;
     const effRates: number[] = [];
+    const vramRates: number[] = [];
     const hostRates: number[] = [];
     const cpiRates: number[] = [];
 
@@ -1290,15 +1663,23 @@ export class StatsCollector {
       throttledSleepMs += b.throttledSleepMs;
       kbdIdleMs += b.kbdIdleMs;
       totalWallMs += b.totalWallMs;
+      vramWrites += b.vramWrites;
+      vramRunTimeMs += b.vramTotalWallMs;
       if (b.isMaxMode) anyMaxMode = true;
       if (b.effectiveHz > maxBucketHz) maxBucketHz = b.effectiveHz;
       // Include 0 Hz KBD-idle buckets so 5s Trim decays smoothly during keyboard waits.
       effRates.push(b.effectiveHz);
+      // Exclude pre-toggle VRAM-off buckets (vramTotalWallMs === 0) so toggling ON never dilutes.
+      if (b.vramTotalWallMs > 0) {
+        vramRates.push(b.vramWritesPerSec);
+        if (b.vramWritesPerSec > maxBucketVramRate) maxBucketVramRate = b.vramWritesPerSec;
+      }
       if (b.hostClockHz > 0) hostRates.push(b.hostClockHz);
       if (b.hostCyclesPerGuest > 0) cpiRates.push(b.hostCyclesPerGuest);
     }
 
     const effectiveHz = computeTrimmedMean(effRates, true);
+    const vramWritesPerSec = computeTrimmedMean(vramRates, true);
     const hostClockHz = computeTrimmedMean(hostRates);
     const hostCyclesPerGuest = computeTrimmedMean(cpiRates);
 
@@ -1315,6 +1696,10 @@ export class StatsCollector {
       throttledSleepMs,
       kbdIdleMs,
       runTimeMs: totalWallMs,
+      vramWrites,
+      vramWritesPerSec,
+      peakVramWritesPerSec: Math.max(maxBucketVramRate, vramWritesPerSec),
+      vramRunTimeMs,
     };
   }
 }
@@ -1333,5 +1718,9 @@ function bucketToSummary(b: CompletedBucket): StatsScopeSummary {
     throttledSleepMs: b.throttledSleepMs,
     kbdIdleMs: b.kbdIdleMs,
     runTimeMs: b.totalWallMs,
+    vramWrites: b.vramWrites,
+    vramWritesPerSec: b.vramWritesPerSec,
+    peakVramWritesPerSec: 0,
+    vramRunTimeMs: b.vramTotalWallMs,
   };
 }

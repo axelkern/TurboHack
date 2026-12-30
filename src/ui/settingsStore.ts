@@ -28,6 +28,7 @@ import {
   isFrequencyOverlayCorner,
   type FrequencyOverlayCorner,
 } from './frequencyOverlay.js';
+import type { VramDisplayUnit } from './overlays.js';
 import { clampSpeedMhz } from './speedControl.js';
 
 /** Storage key for explicit opt-in user preferences in `localStorage`. */
@@ -82,6 +83,7 @@ export interface PersistedSettings {
   readonly statsBottomHeightPx: number;
   readonly statsRightWidthPx: number;
   readonly statsAutoHostProbe: boolean;
+  readonly statsVramUnit: VramDisplayUnit;
   readonly plugins: PluginsConfig;
   readonly displayStyle: DisplayStyleSettings;
 }
@@ -111,6 +113,7 @@ export const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   statsBottomHeightPx: 310,
   statsRightWidthPx: 540,
   statsAutoHostProbe: true,
+  statsVramUnit: 'words',
   plugins: getDefaultPluginsConfig(),
   displayStyle: { ...DEFAULT_DISPLAY_STYLE },
 };
@@ -299,6 +302,7 @@ function sanitizeSettings(raw: unknown): PersistedSettings | null {
       raw.statsAutoHostProbe,
       DEFAULT_PERSISTED_SETTINGS.statsAutoHostProbe,
     ),
+    statsVramUnit: raw.statsVramUnit === 'screens' ? 'screens' : 'words',
     plugins: sanitizePluginsConfig(raw.plugins),
     displayStyle: sanitizeDisplayStyle(raw.displayStyle),
   };

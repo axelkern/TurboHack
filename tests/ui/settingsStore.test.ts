@@ -89,6 +89,7 @@ describe('settingsStore', () => {
       statsBottomHeightPx: 420,
       statsRightWidthPx: 640,
       statsAutoHostProbe: false,
+      statsVramUnit: 'screens',
       plugins: {
         masterEnabled: true,
         plugins: {
@@ -276,5 +277,6 @@ describe('settingsStore', () => {
     expect(loaded?.frequencyOverlay).toBe(true);
     expect(loaded?.frequencyOverlayCorner).toBe('bottom-left');
     expect(loaded?.resetRamMode).toBe(ResetRamMode.KEEP);
+    expect(loaded?.statsVramUnit).toBe('words');
   });
 });

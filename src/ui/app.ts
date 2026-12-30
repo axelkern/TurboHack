@@ -86,6 +86,7 @@ import {
   frequencyUnitForHz,
   HudOverlayController,
   resolveStableFrequencyUnit,
+  type DisplayVramTooltipInfo,
   type FrequencyUnit,
   type PacedSpeedStatus,
 } from './overlays.js';
@@ -294,7 +295,9 @@ export class TurboHackApp {
     updatedFps: 0,
     backend: 'WebGL2',
   };
-  private lastFullScreensPerSec = 0;
+  private lastLiveVramSeq = -1;
+  private lastPeakVramSinceReset = 0;
+  private lastPeakVramForRom = 0;
   private speedTooltipActive = false;
   private cyclesTooltipActive = false;
   private fpsTooltipActive = false;
@@ -326,6 +329,7 @@ export class TurboHackApp {
       onDisplayMetrics: (metrics) => {
         this.displayMetrics = metrics;
         this.updateFpsPill();
+        this.huds?.updateDisplayMetrics(metrics);
       },
       onPasteStatusChange: (status) => {
         this.pasteStatus = status;
@@ -1082,11 +1086,14 @@ export class TurboHackApp {
 
     this.countVramWritesCheckbox.addEventListener('change', () => {
       this.countVramWritesEnabled = this.countVramWritesCheckbox.checked;
-      if (!this.countVramWritesEnabled) {
-        this.lastFullScreensPerSec = 0;
-      }
+      this.statsCollector.setVramCountingEnabled(this.countVramWritesEnabled);
+      this.lastLiveVramSeq = -1;
+      this.lastPeakVramSinceReset = 0;
+      this.lastPeakVramForRom = 0;
       this.host?.setCountVramWrites(this.countVramWritesEnabled);
       this.updateFpsPill();
+      this.huds?.updateVramTelemetry(this.statsCollector.getLiveVramHudState());
+      this.statsPanel?.render(false);
       this.persistSettingsIfOptedIn();
     });
 
@@ -1514,6 +1521,7 @@ export class TurboHackApp {
       bottomHeightPx: DEFAULT_PERSISTED_SETTINGS.statsBottomHeightPx,
       rightWidthPx: DEFAULT_PERSISTED_SETTINGS.statsRightWidthPx,
       autoHostProbe: DEFAULT_PERSISTED_SETTINGS.statsAutoHostProbe,
+      vramUnit: DEFAULT_PERSISTED_SETTINGS.statsVramUnit,
     };
     return {
       executionMode: Number.parseInt(this.executionModeSelect.value, 10) as ExecutionModeValue,
@@ -1542,6 +1550,7 @@ export class TurboHackApp {
       statsBottomHeightPx: statsPrefs.bottomHeightPx,
       statsRightWidthPx: statsPrefs.rightWidthPx,
       statsAutoHostProbe: statsPrefs.autoHostProbe,
+      statsVramUnit: statsPrefs.vramUnit,
       plugins: this.pluginsPanel?.getConfig() ?? DEFAULT_PERSISTED_SETTINGS.plugins,
       displayStyle: { ...this.displayStyle },
     };
@@ -1579,9 +1588,10 @@ export class TurboHackApp {
 
       this.countVramWritesEnabled = settings.countVramWrites;
       this.countVramWritesCheckbox.checked = settings.countVramWrites;
-      if (!settings.countVramWrites) {
-        this.lastFullScreensPerSec = 0;
-      }
+      this.statsCollector.setVramCountingEnabled(settings.countVramWrites);
+      this.lastLiveVramSeq = -1;
+      this.lastPeakVramSinceReset = 0;
+      this.lastPeakVramForRom = 0;
       this.host?.setCountVramWrites(settings.countVramWrites);
 
       this.setCapsLockEnabled(settings.capsLockOverride);
@@ -1610,6 +1620,7 @@ export class TurboHackApp {
         bottomHeightPx: settings.statsBottomHeightPx,
         rightWidthPx: settings.statsRightWidthPx,
         autoHostProbe: settings.statsAutoHostProbe,
+        vramUnit: settings.statsVramUnit,
       });
       this.syncHostClockMeasurement();
       this.pluginsPanel?.applyConfig(settings.plugins);
@@ -1959,8 +1970,12 @@ export class TurboHackApp {
     this.lastLiveSpeedSeq = -1;
     this.lastPeakSinceResetHz = 0;
     this.lastPeakForRomHz = 0;
+    this.lastLiveVramSeq = -1;
+    this.lastPeakVramSinceReset = 0;
+    this.lastPeakVramForRom = 0;
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
+    this.updateFpsPill();
     this.statsPanel?.clearFreqUnits();
     this.statsPanel?.render();
     await this.host?.loadRom(rom.instructions, autoStart);
@@ -2010,8 +2025,24 @@ export class TurboHackApp {
       this.lastPeakSinceResetHz = peakState.peakSinceResetHz;
       this.lastPeakForRomHz = peakState.peakForRomHz;
     }
+    const vramHud = this.statsCollector.getLiveVramHudState();
+    const vramLiveChanged = vramHud.enabled && vramHud.seq !== this.lastLiveVramSeq;
+    const vramPeakChanged =
+      vramHud.enabled &&
+      (vramHud.peakSinceResetWordsPerSec !== this.lastPeakVramSinceReset ||
+        vramHud.peakForRomWordsPerSec !== this.lastPeakVramForRom);
+    if (vramLiveChanged) {
+      this.lastLiveVramSeq = vramHud.seq;
+    }
+    if (vramPeakChanged) {
+      this.lastPeakVramSinceReset = vramHud.peakSinceResetWordsPerSec;
+      this.lastPeakVramForRom = vramHud.peakForRomWordsPerSec;
+    }
     if ((bucketDone || liveSpeedChanged || peakChanged) && this.speedTooltipActive) {
       this.updateSpeedTooltip();
+    }
+    if ((vramLiveChanged || vramPeakChanged) && this.fpsTooltipActive) {
+      this.updateFpsPill();
     }
     if (this.statsPanel?.isVisible()) {
       const needFullRender =
@@ -2021,7 +2052,13 @@ export class TurboHackApp {
         cyclesChangedWhileStopped;
       if (needFullRender) {
         this.statsPanel.render(true);
-      } else if (liveSpeedChanged || peakChanged || modeChanged) {
+      } else if (
+        liveSpeedChanged ||
+        peakChanged ||
+        modeChanged ||
+        vramLiveChanged ||
+        vramPeakChanged
+      ) {
         this.statsPanel.render(false);
       }
     }
@@ -2140,18 +2177,11 @@ export class TurboHackApp {
       }
     }
 
-    if (this.countVramWritesEnabled) {
-      this.lastFullScreensPerSec = snap.instantVramWritesPerSec / 8192;
-      if (this.fpsTooltipActive) {
-        this.updateFpsPill();
-      }
-    }
-
     this.huds?.update(
       snap,
       this.currentRom,
       this.displayMetrics,
-      this.countVramWritesEnabled,
+      vramHud,
       this.backingWidth,
       this.backingHeight,
       this.observedPhysWidth,
@@ -2165,9 +2195,12 @@ export class TurboHackApp {
     this.lastSpeedUnit = null;
     this.lastLiveSpeedSeq = -1;
     this.lastPeakSinceResetHz = 0;
+    this.lastLiveVramSeq = -1;
+    this.lastPeakVramSinceReset = 0;
     this.statsPanel?.clearFreqUnits(['last1s', 'trim5s', 'sinceChange', 'sinceReset']);
     this.resetFrequencyOverlayText();
     this.updateSpeedTooltip();
+    this.updateFpsPill();
   }
 
   private updateSpeedTooltip(): void {
@@ -2195,10 +2228,18 @@ export class TurboHackApp {
     if (this.statusFpsEl.textContent !== fpsText) {
       this.statusFpsEl.textContent = fpsText;
     }
+    const vramHud = this.countVramWritesEnabled ? this.statsCollector.getLiveVramHudState() : null;
+    const vramInfo: DisplayVramTooltipInfo | null = vramHud?.enabled
+      ? {
+          liveWordsPerSec: vramHud.liveWordsPerSec,
+          peakSinceResetWordsPerSec: vramHud.peakSinceResetWordsPerSec,
+          hasData: vramHud.hasData,
+        }
+      : null;
     const tooltip = formatDisplayFpsTooltip(
       this.displayMetrics.displayFps,
       this.displayMetrics.updatedFps,
-      this.countVramWritesEnabled ? this.lastFullScreensPerSec : null,
+      vramInfo,
     );
     if (this.statusFpsTooltipEl.textContent !== tooltip) {
       this.statusFpsTooltipEl.textContent = tooltip;

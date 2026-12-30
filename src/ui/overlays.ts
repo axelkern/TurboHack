@@ -1,12 +1,14 @@
 /**
  * Purpose: Manages draggable translucent HUD overlays (CPU State & Detailed Status) with
  * Dec/Hex/Bin radix formatting, header double-click dismiss, and side-effect-free M inspection.
- * Public API: HudOverlayController, NumberRadix, FrequencyUnit, PacedSpeedStatus, PeakFrequencyState,
+ * Public API: HudOverlayController, NumberRadix, FrequencyUnit, VramDisplayUnit,
+ * DisplayVramTooltipInfo, CHANGED_FRAMES_TOOLTIP, PacedSpeedStatus, PeakFrequencyState,
  * formatHackWord(), formatCycleCount(), formatExactCycleCount(), formatCycleCountTooltip(),
  * formatFrequency(), frequencyUnitForHz(), resolveStableFrequencyUnit(), formatFrequencyWithUnit(),
  * classifyPacedSpeed(), formatPeakFrequency(), formatHudPeakFrequency(), formatPeakFrequencyTooltip(),
- * formatDisplayFps(), formatDisplayFpsTooltip(), formatExecutionMode(), formatSafepointQuantum(),
- * formatHostClock(), formatHostClockTooltip(), formatHostCyclesPerGuest(),
+ * formatVramRate(), formatVramDualRate(), formatVramCount(), formatChangedFrames(),
+ * formatHudVramTooltip(), formatDisplayFps(), formatDisplayFpsTooltip(), formatExecutionMode(),
+ * formatSafepointQuantum(), formatHostClock(), formatHostClockTooltip(), formatHostCyclesPerGuest(),
  * formatHostCyclesPerGuestTooltip(), formatCompiledCoverageTooltip(), formatWarningCount(),
  * formatWarningBadge().
  * Usage: const huds = new HudOverlayController(onClose); huds.updateCpuHud(snap, rom);
@@ -17,10 +19,12 @@ import {
   ActualRunState,
   ExecutionMode,
   HostClockFlag,
+  VRAM_WORDS,
   type ActualRunStateValue,
 } from '../engine/memory/memoryLayout.js';
 import { formatWarningEntry, type WarningLogSnapshot } from '../engine/memory/warningLog.js';
 import type { DisplayMetrics } from '../engine/runtime/runtimeHost.js';
+import type { LiveVramHudState } from '../engine/runtime/statsCollector.js';
 import { disassemble } from '../platforms/hack/isa.js';
 import type { HackRomImage } from '../platforms/hack/loader.js';
 import { formatFullBuildVersion, formatShortBuildVersion, getBuildInfo } from '../version.js';
@@ -185,23 +189,110 @@ export function formatPeakFrequencyTooltip(
   return peakPart;
 }
 
+/** Display unit toggle for emulated VRAM throughput and totals. */
+export type VramDisplayUnit = 'words' | 'screens';
+
+/** Compact VRAM rate/peak info shown inside the status-bar FPS hover tooltip. */
+export interface DisplayVramTooltipInfo {
+  readonly liveWordsPerSec: number;
+  readonly peakSinceResetWordsPerSec: number;
+  readonly hasData: boolean;
+}
+
+/** Shared tooltip explaining the host-display `Changed Frames` readout. */
+export const CHANGED_FRAMES_TOOLTIP =
+  'Host VSync frames with ≥1 changed pixel triggering a GPU upload out of display refresh rate';
+
+function formatCompactSi(n: number): string {
+  const safe = Math.max(0, Number.isFinite(n) ? n : 0);
+  if (safe === 0) return '0';
+  if (safe < 1) return safe.toFixed(1);
+  if (safe < 999.5) return String(Math.round(safe));
+  if (safe < 99_950) return `${(safe / 1e3).toFixed(1)}k`;
+  if (safe < 999_500) return `${Math.round(safe / 1e3)}k`;
+  if (safe < 9_995_000) return `${(safe / 1e6).toFixed(2)}M`;
+  if (safe < 99_950_000) return `${(safe / 1e6).toFixed(1)}M`;
+  if (safe < 999_500_000) return `${Math.round(safe / 1e6)}M`;
+  return `${(safe / 1e9).toFixed(2)}G`;
+}
+
+function formatScreensScalar(screens: number): string {
+  const safe = Math.max(0, Number.isFinite(screens) ? screens : 0);
+  if (safe <= 0) return '0.00';
+  if (safe < 0.01) return '<0.01';
+  if (safe < 10) return safe.toFixed(2);
+  if (safe < 100) return safe.toFixed(1);
+  if (safe < 9_995) return Math.round(safe).toLocaleString('en-US');
+  return formatCompactSi(safe);
+}
+
+/** Formats an emulated VRAM write rate in `w/s` or equivalent full `scr/s`. */
+export function formatVramRate(wordsPerSec: number, unit: VramDisplayUnit): string {
+  const safe = Math.max(0, Number.isFinite(wordsPerSec) ? wordsPerSec : 0);
+  if (unit === 'words') {
+    return `${formatCompactSi(safe)} w/s`;
+  }
+  return `${formatScreensScalar(safe / VRAM_WORDS)} scr/s`;
+}
+
+/** Formats dual-unit VRAM throughput for the Details HUD (`12.4k w/s · 1.51 scr/s`). */
+export function formatVramDualRate(wordsPerSec: number): string {
+  return `${formatVramRate(wordsPerSec, 'words')} · ${formatVramRate(wordsPerSec, 'screens')}`;
+}
+
+/** Formats a cumulative VRAM write count in 16-bit words or equivalent full screens. */
+export function formatVramCount(words: bigint, unit: VramDisplayUnit): string {
+  if (unit === 'words') {
+    return words.toLocaleString('en-US');
+  }
+  return `${formatScreensScalar(Number(words) / VRAM_WORDS)} scr`;
+}
+
+/** Formats host-display changed frames relative to VSync refresh rate (`18 / 60 fps`). */
+export function formatChangedFrames(updatedFps: number, displayFps: number): string {
+  return `${updatedFps} / ${displayFps} fps`;
+}
+
+/** Formats the multi-line Details HUD hover tooltip for `VRAM Writes`. */
+export function formatHudVramTooltip(vram: LiveVramHudState): string {
+  if (!vram.enabled) {
+    return 'Enable "Count VRAM writes" in Settings to measure emulated Hack VRAM throughput (8,192 16-px words = 1 full screen)';
+  }
+  const fmtOpt = (rate: number): string =>
+    rate > 0 ? `${formatVramRate(rate, 'words')} (${formatVramRate(rate, 'screens')})` : '—';
+  return [
+    `Peak (since reset): ${fmtOpt(vram.peakSinceResetWordsPerSec)} · ROM peak: ${fmtOpt(vram.peakForRomWordsPerSec)}`,
+    `Since reset avg: ${fmtOpt(vram.sinceResetAvgWordsPerSec)} · Total: ${vram.sinceResetWrites.toLocaleString('en-US')} words (${formatVramCount(vram.sinceResetWrites, 'screens')})`,
+    '8,192 16-px words = 1 full screen',
+  ].join('\n');
+}
+
 /** Formats the primary status-bar FPS pill (`60 fps` while running, `0 fps` when paused). */
 export function formatDisplayFps(displayFps: number): string {
   return `${displayFps} fps`;
 }
 
-/** Formats the status-bar FPS hover tooltip with changed frames/s and optional Full Screens/s. */
+/** Formats the status-bar FPS hover tooltip with changed frames/s and optional VRAM rate/peak. */
 export function formatDisplayFpsTooltip(
   displayFps: number,
   updatedFps: number,
-  fullScreensPerSec: number | null,
+  vram: DisplayVramTooltipInfo | null,
 ): string {
-  const fullSuffix =
-    fullScreensPerSec !== null ? ` · Full Screens/s: ${fullScreensPerSec.toFixed(1)}/s` : '';
-  if (displayFps > 0) {
-    return `Display refresh: ${displayFps} fps (${updatedFps} changed frames/s${fullSuffix})`;
+  const base =
+    displayFps > 0
+      ? `Display: ${updatedFps} / ${displayFps} changed frames/s`
+      : 'Display paused (0 fps)';
+  if (vram === null) {
+    return base;
   }
-  return `Display paused (0 fps${fullSuffix})`;
+  const live = vram.hasData
+    ? `${formatVramRate(vram.liveWordsPerSec, 'words')} (${formatVramRate(vram.liveWordsPerSec, 'screens')})`
+    : '—';
+  const peak =
+    vram.peakSinceResetWordsPerSec > 0
+      ? `${formatVramRate(vram.peakSinceResetWordsPerSec, 'words')} (${formatVramRate(vram.peakSinceResetWordsPerSec, 'screens')})`
+      : '—';
+  return `${base} · VRAM: ${live} · Peak: ${peak}`;
 }
 
 /** Maximum positive signed 32-bit integer warning count stored in shared status memory. */
@@ -492,11 +583,35 @@ export class HudOverlayController {
     this.statusHud.hidden = !visible;
   }
 
+  /** Updates the host-display `Changed Frames` row in Details HUD immediately. */
+  updateDisplayMetrics(metrics: DisplayMetrics): void {
+    if (this.statusHud.hidden) return;
+    setText(this.screenUpdatesEl, formatChangedFrames(metrics.updatedFps, metrics.displayFps));
+    if (this.screenUpdatesEl.title !== CHANGED_FRAMES_TOOLTIP) {
+      this.screenUpdatesEl.title = CHANGED_FRAMES_TOOLTIP;
+    }
+  }
+
+  /** Updates the opt-in emulated `VRAM Writes` row in Details HUD immediately. */
+  updateVramTelemetry(vram: LiveVramHudState): void {
+    if (this.statusHud.hidden) return;
+    const text = !vram.enabled
+      ? 'Off'
+      : vram.hasData
+        ? formatVramDualRate(vram.liveWordsPerSec)
+        : '—';
+    setText(this.fullScreensEl, text);
+    const title = formatHudVramTooltip(vram);
+    if (this.fullScreensEl.title !== title) {
+      this.fullScreensEl.title = title;
+    }
+  }
+
   update(
     snap: CpuSnapshot,
     rom: HackRomImage | null,
     metrics: DisplayMetrics,
-    vramTelemetryEnabled: boolean,
+    vramTelemetry: LiveVramHudState,
     canvasWidth: number,
     canvasHeight: number,
     observedPhysWidth?: number | null,
@@ -541,14 +656,8 @@ export class HudOverlayController {
       if (this.pollCyclesEl.title !== pollTitle) {
         this.pollCyclesEl.title = pollTitle;
       }
-      setText(this.screenUpdatesEl, `${metrics.updatedFps}/s`);
-
-      if (vramTelemetryEnabled) {
-        const fullScreensPerSec = snap.instantVramWritesPerSec / 8192;
-        setText(this.fullScreensEl, `${fullScreensPerSec.toFixed(1)}/s`);
-      } else {
-        setText(this.fullScreensEl, 'Off');
-      }
+      this.updateDisplayMetrics(metrics);
+      this.updateVramTelemetry(vramTelemetry);
 
       setText(this.dprEl, (window.devicePixelRatio || 1).toFixed(2));
       if (observedPhysWidth && observedPhysHeight) {

@@ -1689,4 +1689,248 @@ describe('StatsCollector', () => {
     expect(view.scopes.rom.peakHz).toBe(0);
     expect(view.scopes.manual.peakHz).toBe(0);
   });
+
+  it('keeps VRAM telemetry disabled by default with 10-line CSV export', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 16_384n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    const view = collector.getSnapshot();
+    expect(view.vramEnabled).toBe(false);
+    expect(view.scopes.sinceReset.vramWrites).toBe(0n);
+    expect(view.scopes.sinceReset.vramRunTimeMs).toBe(0);
+    expect(collector.getLiveVramHudState().enabled).toBe(false);
+    expect(formatStatsCsv(view, 'Screen.asm').split('\n').length).toBe(10);
+  });
+
+  it('tracks unified 2 Hz sliding VRAM rates, Peak >= live invariant, and 13-line CSV when enabled', () => {
+    const collector = new StatsCollector();
+    collector.setVramCountingEnabled(true);
+    collector.onRomLoaded();
+
+    // 500 ms @ 16,384 w/s (8,192 writes), then 500 ms @ 32,768 w/s (16,384 writes) -> 24,576 w/s.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 8_192n,
+        activeExecMs: 500,
+        statsEpoch: 1,
+      }),
+      500,
+      false,
+    );
+    expect(collector.getLiveVramHudState().hasData).toBe(false);
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 2_000_000n,
+        vramWrites: 24_576n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    const live1 = collector.getLiveSlidingVram();
+    expect(live1.wordsPerSec).toBeCloseTo(24_576);
+    expect(collector.getPeakVramState().peakSinceResetWordsPerSec).toBeCloseTo(24_576);
+    expect(collector.getPeakVramState().peakSinceResetWordsPerSec).toBeGreaterThanOrEqual(
+      live1.wordsPerSec,
+    );
+
+    // Next 500 ms drops to 8,192 w/s (4,096 writes) -> sliding 1.0 s = 20,480 w/s; Peak stays 24,576.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 3_000_000n,
+        vramWrites: 28_672n,
+        activeExecMs: 1_500,
+        statsEpoch: 1,
+      }),
+      1_500,
+      false,
+    );
+    const live2 = collector.getLiveSlidingVram();
+    expect(live2.wordsPerSec).toBeCloseTo(20_480);
+    expect(collector.getPeakVramState().peakSinceResetWordsPerSec).toBeCloseTo(24_576);
+    expect(collector.getPeakVramState().peakSinceResetWordsPerSec).toBeGreaterThanOrEqual(
+      live2.wordsPerSec,
+    );
+
+    const view = collector.getSnapshot();
+    expect(view.vramEnabled).toBe(true);
+    expect(view.scopes.last1s.vramWrites).toBe(24_576n);
+    expect(view.scopes.last1s.vramWritesPerSec).toBeCloseTo(24_576);
+    expect(view.scopes.last1s.peakVramWritesPerSec).toBe(0);
+    expect(view.scopes.sinceReset.vramWrites).toBe(28_672n);
+
+    const csv = formatStatsCsv(view, 'Screen.asm');
+    const lines = csv.split('\n');
+    expect(lines.length).toBe(13);
+    expect(csv).toContain('VRAM Rate (words/s)');
+    expect(csv).toContain('Peak VRAM (words/s)');
+    expect(csv).toContain('VRAM Writes (words)');
+  });
+
+  it('holds live VRAM rate on pause and flushes sub-second runs (>= 50 ms)', () => {
+    const collector = new StatsCollector();
+    collector.setVramCountingEnabled(true);
+    collector.onRomLoaded();
+
+    // Sub-second run: 400 ms, 4,096 writes -> 10,240 w/s.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.HALTED,
+        cycles: 500_000n,
+        vramWrites: 4_096n,
+        activeExecMs: 400,
+        statsEpoch: 1,
+      }),
+      400,
+      false,
+    );
+    const hud = collector.getLiveVramHudState();
+    expect(hud.hasData).toBe(true);
+    expect(hud.liveWordsPerSec).toBeCloseTo(10_240);
+    expect(hud.peakSinceResetWordsPerSec).toBeCloseTo(10_240);
+    expect(collector.getSnapshot().scopes.last1s.vramWritesPerSec).toBeCloseTo(10_240);
+    expect(collector.getSnapshot().scopes.trim5s.vramWritesPerSec).toBeCloseTo(10_240);
+
+    // Resuming keeps the held live rate until new data completes.
+    collector.onResume();
+    expect(collector.getLiveVramHudState().liveWordsPerSec).toBeCloseTo(10_240);
+  });
+
+  it('decays live/last1s/5sTrim VRAM rates to 0 during WAITING_KBD while keeping cumulative peak', () => {
+    const collector = new StatsCollector();
+    collector.setVramCountingEnabled(true);
+    collector.onRomLoaded();
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 8_192n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    expect(collector.getLiveVramHudState().liveWordsPerSec).toBeCloseTo(8_192);
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.WAITING_KBD,
+        cycles: 1_000_000n,
+        vramWrites: 8_192n,
+        activeExecMs: 1_000,
+        kbdIdleMs: 0,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    for (let s = 2; s <= 7; s++) {
+      collector.tick(s * 1_000);
+    }
+
+    const view = collector.getSnapshot();
+    expect(collector.getLiveVramHudState().liveWordsPerSec).toBe(0);
+    expect(view.scopes.last1s.vramWritesPerSec).toBe(0);
+    expect(view.scopes.last1s.vramRunTimeMs).toBeCloseTo(1_000);
+    expect(view.scopes.trim5s.vramWritesPerSec).toBe(0);
+    expect(view.scopes.sinceReset.vramWritesPerSec).toBeCloseTo(8_192);
+    expect(view.scopes.sinceReset.peakVramWritesPerSec).toBeCloseTo(8_192);
+  });
+
+  it('never dilutes VRAM averages or smears writes across a mid-bucket toggle ON boundary', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    // First 250 ms with VRAM counting OFF (and pre-existing writes ignored).
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 250_000n,
+        vramWrites: 50_000n,
+        activeExecMs: 250,
+        statsEpoch: 1,
+      }),
+      250,
+      false,
+    );
+
+    // Toggle VRAM counting ON mid-run and run 750 ms writing 6,000 words -> 8,000 w/s exact.
+    collector.setVramCountingEnabled(true);
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 56_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    const view = collector.getSnapshot();
+    expect(view.scopes.sinceReset.vramWrites).toBe(6_000n);
+    expect(view.scopes.sinceReset.vramRunTimeMs).toBeCloseTo(750);
+    expect(view.scopes.sinceReset.vramWritesPerSec).toBeCloseTo(8_000);
+    expect(view.scopes.last1s.vramWrites).toBe(6_000n);
+    expect(view.scopes.last1s.vramRunTimeMs).toBeCloseTo(750);
+    expect(view.scopes.last1s.vramWritesPerSec).toBeCloseTo(8_000);
+    expect(view.scopes.trim5s.vramWritesPerSec).toBeCloseTo(8_000);
+    expect(collector.getLiveVramHudState().liveWordsPerSec).toBeCloseTo(8_000);
+  });
+
+  it('preserves ROM and Manual VRAM stats on Reset and clears all scopes on ROM load', () => {
+    const collector = new StatsCollector();
+    collector.setVramCountingEnabled(true);
+    collector.onRomLoaded();
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 16_384n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    collector.onReset(true);
+    let view = collector.getSnapshot();
+    expect(view.scopes.sinceReset.vramWrites).toBe(0n);
+    expect(view.scopes.sinceReset.peakVramWritesPerSec).toBe(0);
+    expect(view.scopes.last1s.vramWrites).toBe(0n);
+    expect(collector.getLiveVramHudState().hasData).toBe(false);
+    expect(view.scopes.rom.vramWrites).toBe(16_384n);
+    expect(view.scopes.rom.peakVramWritesPerSec).toBeCloseTo(16_384);
+    expect(view.scopes.manual.vramWrites).toBe(16_384n);
+    expect(view.scopes.manual.peakVramWritesPerSec).toBeCloseTo(16_384);
+
+    collector.onRomLoaded();
+    view = collector.getSnapshot();
+    expect(view.scopes.rom.vramWrites).toBe(0n);
+    expect(view.scopes.rom.peakVramWritesPerSec).toBe(0);
+    expect(view.scopes.manual.vramWrites).toBe(0n);
+    expect(view.scopes.manual.peakVramWritesPerSec).toBe(0);
+  });
 });
