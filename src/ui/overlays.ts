@@ -6,8 +6,9 @@
  * formatHackWord(), formatCycleCount(), formatExactCycleCount(), formatCycleCountTooltip(),
  * formatFrequency(), frequencyUnitForHz(), resolveStableFrequencyUnit(), formatFrequencyWithUnit(),
  * classifyPacedSpeed(), formatPeakFrequency(), formatHudPeakFrequency(), formatPeakFrequencyTooltip(),
- * formatVramRate(), formatVramDualRate(), formatVramCount(), formatChangedFrames(),
- * formatHudVramTooltip(), formatDisplayFps(), formatDisplayFpsTooltip(), formatExecutionMode(),
+ * formatVramRate(), formatVramDualRate(), formatVramPerMcyc(), formatVramCycleShare(),
+ * formatCyclesPerVramWrite(), formatVramPerCycleBreakdown(), formatVramCount(),
+ * formatChangedFrames(), formatHudVramTooltip(), formatDisplayFps(), formatDisplayFpsTooltip(), formatExecutionMode(),
  * formatSafepointQuantum(), formatHostClock(), formatHostClockTooltip(), formatHostCyclesPerGuest(),
  * formatHostCyclesPerGuestTooltip(), formatCompiledCoverageTooltip(), formatWarningCount(),
  * formatWarningBadge().
@@ -240,6 +241,56 @@ export function formatVramDualRate(wordsPerSec: number): string {
   return `${formatVramRate(wordsPerSec, 'words')} · ${formatVramRate(wordsPerSec, 'screens')}`;
 }
 
+/** Formats speed-independent VRAM writes per million Hack cycles (`w/Mcyc` or `scr/Mcyc`). */
+export function formatVramPerMcyc(wordsPerMcyc: number, unit: VramDisplayUnit): string {
+  const safe = Math.max(0, Number.isFinite(wordsPerMcyc) ? wordsPerMcyc : 0);
+  if (unit === 'words') {
+    return `${formatCompactSi(safe)} w/Mcyc`;
+  }
+  return `${formatScreensScalar(safe / VRAM_WORDS)} scr/Mcyc`;
+}
+
+/** Formats the share of Hack cycles that wrote to VRAM (`0.00%`..`100%`). */
+export function formatVramCycleShare(wordsPerMcyc: number): string {
+  const pct = Math.max(0, Number.isFinite(wordsPerMcyc) ? wordsPerMcyc : 0) / 10_000;
+  if (pct === 0) return '0.00%';
+  if (pct < 0.01) return '<0.01%';
+  if (pct < 10) return `${pct.toFixed(2)}%`;
+  if (pct < 100) return `${pct.toFixed(1)}%`;
+  return '100%';
+}
+
+/** Formats inverse Hack cycles per VRAM word or equivalent full screen (`cyc/w` or `cyc/scr`). */
+export function formatCyclesPerVramWrite(
+  wordsPerMcyc: number,
+  unit: VramDisplayUnit = 'words',
+): string {
+  if (!(wordsPerMcyc > 0) || !Number.isFinite(wordsPerMcyc)) {
+    return '—';
+  }
+  const cycPerWord = 1_000_000 / wordsPerMcyc;
+  if (unit === 'screens') {
+    return `${formatCompactSi(cycPerWord * VRAM_WORDS)} cyc/scr`;
+  }
+  if (cycPerWord < 10) return `${cycPerWord.toFixed(2)} cyc/w`;
+  if (cycPerWord < 100) return `${cycPerWord.toFixed(1)} cyc/w`;
+  if (cycPerWord < 999.5) return `${Math.round(cycPerWord)} cyc/w`;
+  return `${formatCompactSi(cycPerWord)} cyc/w`;
+}
+
+/** Formats all cycle-normalized VRAM lenses together for hover tooltips. */
+export function formatVramPerCycleBreakdown(wordsPerMcyc: number): string {
+  if (!(wordsPerMcyc > 0) || !Number.isFinite(wordsPerMcyc)) {
+    return '0 w/Mcyc · 0.00 scr/Mcyc · 0.00% of cycles';
+  }
+  return [
+    formatVramPerMcyc(wordsPerMcyc, 'words'),
+    formatVramPerMcyc(wordsPerMcyc, 'screens'),
+    `${formatVramCycleShare(wordsPerMcyc)} of cycles`,
+    formatCyclesPerVramWrite(wordsPerMcyc, 'words'),
+  ].join(' · ');
+}
+
 /** Formats a cumulative VRAM write count in 16-bit words or equivalent full screens. */
 export function formatVramCount(words: bigint, unit: VramDisplayUnit): string {
   if (unit === 'words') {
@@ -260,11 +311,17 @@ export function formatHudVramTooltip(vram: LiveVramHudState): string {
   }
   const fmtOpt = (rate: number): string =>
     rate > 0 ? `${formatVramRate(rate, 'words')} (${formatVramRate(rate, 'screens')})` : '—';
-  return [
+  const lines = [
     `Peak (since reset): ${fmtOpt(vram.peakSinceResetWordsPerSec)} · ROM peak: ${fmtOpt(vram.peakForRomWordsPerSec)}`,
     `Since reset avg: ${fmtOpt(vram.sinceResetAvgWordsPerSec)} · Total: ${vram.sinceResetWrites.toLocaleString('en-US')} words (${formatVramCount(vram.sinceResetWrites, 'screens')})`,
-    '8,192 16-px words = 1 full screen',
-  ].join('\n');
+  ];
+  if (vram.sinceResetVramCycles > 0n) {
+    lines.push(
+      `Per Mcyc (since reset): ${formatVramPerCycleBreakdown(vram.sinceResetWritesPerMcyc)}`,
+    );
+  }
+  lines.push('8,192 16-px words = 1 full screen');
+  return lines.join('\n');
 }
 
 /** Formats the primary status-bar FPS pill (`60 fps` while running, `0 fps` when paused). */

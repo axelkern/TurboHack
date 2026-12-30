@@ -37,8 +37,12 @@ import {
   formatPeakFrequencyTooltip,
   formatSafepointQuantum,
   formatVramCount,
+  formatVramCycleShare,
   formatVramDualRate,
+  formatVramPerCycleBreakdown,
+  formatVramPerMcyc,
   formatVramRate,
+  formatCyclesPerVramWrite,
   formatWarningBadge,
   formatWarningCount,
   frequencyUnitForHz,
@@ -116,6 +120,8 @@ describe('overlay formatters', () => {
         peakForRomWordsPerSec: 0,
         sinceResetAvgWordsPerSec: 0,
         sinceResetWrites: 0n,
+        sinceResetWritesPerMcyc: 0,
+        sinceResetVramCycles: 0n,
       }),
     ).toContain('Count VRAM writes');
 
@@ -128,10 +134,29 @@ describe('overlay formatters', () => {
       peakForRomWordsPerSec: 24_576,
       sinceResetAvgWordsPerSec: 10_000,
       sinceResetWrites: 24_576n,
+      sinceResetWritesPerMcyc: 2_400,
+      sinceResetVramCycles: 1_000_000n,
     });
     expect(tip).toContain('Peak (since reset): 18.2k w/s (2.22 scr/s)');
     expect(tip).toContain('ROM peak: 24.6k w/s (3.00 scr/s)');
     expect(tip).toContain('Total: 24,576 words (3.00 scr)');
+    expect(tip).toContain(
+      'Per Mcyc (since reset): 2.4k w/Mcyc · 0.29 scr/Mcyc · 0.24% of cycles · 417 cyc/w',
+    );
+
+    expect(formatVramPerMcyc(0, 'words')).toBe('0 w/Mcyc');
+    expect(formatVramPerMcyc(0, 'screens')).toBe('0.00 scr/Mcyc');
+    expect(formatVramPerMcyc(2_400, 'words')).toBe('2.4k w/Mcyc');
+    expect(formatVramPerMcyc(16_384, 'screens')).toBe('2.00 scr/Mcyc');
+    expect(formatVramCycleShare(0)).toBe('0.00%');
+    expect(formatVramCycleShare(50)).toBe('<0.01%');
+    expect(formatVramCycleShare(2_400)).toBe('0.24%');
+    expect(formatVramCycleShare(167_000)).toBe('16.7%');
+    expect(formatCyclesPerVramWrite(0)).toBe('—');
+    expect(formatCyclesPerVramWrite(166_667)).toBe('6.00 cyc/w');
+    expect(formatCyclesPerVramWrite(2_400)).toBe('417 cyc/w');
+    expect(formatCyclesPerVramWrite(2_400, 'screens')).toBe('3.41M cyc/scr');
+    expect(formatVramPerCycleBreakdown(0)).toBe('0 w/Mcyc · 0.00 scr/Mcyc · 0.00% of cycles');
   });
 
   it('formats clock frequencies across Hz, kHz, MHz, and GHz scales', () => {
@@ -351,6 +376,8 @@ describe('overlay formatters', () => {
       vramWritesPerSec: 0,
       peakVramWritesPerSec: 0,
       vramRunTimeMs: 0,
+      vramCycles: 0n,
+      vramWritesPerMcyc: 0,
       isMaxMode: true,
       ...overrides,
     });
@@ -414,5 +441,35 @@ describe('overlay formatters', () => {
     expect(formatStatsCellValue('vramWrites', 'sinceReset', vramActive, stickyMhz, 'screens')).toBe(
       '2.00 scr',
     );
+    expect(formatStatsCellValue('vramPerMcyc', 'last1s', makeSummary(), stickyMhz, 'words')).toBe(
+      '—',
+    );
+    expect(
+      formatStatsCellValue(
+        'vramPerMcyc',
+        'last1s',
+        makeSummary({ vramCycles: 1_000_000n, vramWritesPerMcyc: 0 }),
+        stickyMhz,
+        'words',
+      ),
+    ).toBe('0 w/Mcyc');
+    expect(
+      formatStatsCellValue(
+        'vramPerMcyc',
+        'sinceReset',
+        makeSummary({ vramCycles: 1_000_000n, vramWritesPerMcyc: 16_384 }),
+        stickyMhz,
+        'words',
+      ),
+    ).toBe('16.4k w/Mcyc');
+    expect(
+      formatStatsCellValue(
+        'vramPerMcyc',
+        'sinceReset',
+        makeSummary({ vramCycles: 1_000_000n, vramWritesPerMcyc: 16_384 }),
+        stickyMhz,
+        'screens',
+      ),
+    ).toBe('2.00 scr/Mcyc');
   });
 });

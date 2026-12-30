@@ -1778,9 +1778,10 @@ describe('StatsCollector', () => {
 
     const csv = formatStatsCsv(view, 'Screen.asm');
     const lines = csv.split('\n');
-    expect(lines.length).toBe(13);
+    expect(lines.length).toBe(14);
     expect(csv).toContain('VRAM Rate (words/s)');
     expect(csv).toContain('Peak VRAM (words/s)');
+    expect(csv).toContain('VRAM / Mcyc (words/Mcyc)');
     expect(csv).toContain('VRAM Writes (words)');
   });
 
@@ -1932,5 +1933,151 @@ describe('StatsCollector', () => {
     expect(view.scopes.rom.peakVramWritesPerSec).toBe(0);
     expect(view.scopes.manual.vramWrites).toBe(0n);
     expect(view.scopes.manual.peakVramWritesPerSec).toBe(0);
+  });
+
+  it('computes identical VRAM / Mcyc across speeds, pacing, and WAITING_KBD idle', () => {
+    const runAtDuration = (durationMs: number, isThrottled: boolean): StatsCollector => {
+      const collector = new StatsCollector();
+      collector.setVramCountingEnabled(true);
+      collector.onRomLoaded();
+      collector.onSnapshot(
+        makeSnap({
+          actualRunState: ActualRunState.RUNNING,
+          cycles: 1_000_000n,
+          vramWrites: 16_384n,
+          activeExecMs: isThrottled ? durationMs / 2 : durationMs,
+          throttledSleepMs: isThrottled ? durationMs / 2 : 0,
+          statsEpoch: 1,
+        }),
+        durationMs,
+        isThrottled,
+      );
+      if (durationMs < 1_000) {
+        collector.onSnapshot(
+          makeSnap({
+            actualRunState: ActualRunState.HALTED,
+            cycles: 1_000_000n,
+            vramWrites: 16_384n,
+            activeExecMs: isThrottled ? durationMs / 2 : durationMs,
+            throttledSleepMs: isThrottled ? durationMs / 2 : 0,
+            statsEpoch: 1,
+          }),
+          durationMs,
+          isThrottled,
+        );
+      }
+      return collector;
+    };
+
+    const fast = runAtDuration(100, false);
+    const ref1s = runAtDuration(1_000, false);
+    const slow = runAtDuration(10_000, true);
+
+    for (const c of [fast, ref1s, slow]) {
+      const view = c.getSnapshot();
+      // Per-bucket integer rounding can shift a single 1 s split by ±1 write (< 0.1%).
+      expect(Math.abs(view.scopes.last1s.vramWritesPerMcyc - 16_384)).toBeLessThan(15);
+      expect(Math.abs(view.scopes.trim5s.vramWritesPerMcyc - 16_384)).toBeLessThan(15);
+      expect(view.scopes.sinceChange.vramWritesPerMcyc).toBeCloseTo(16_384);
+      expect(view.scopes.sinceReset.vramWritesPerMcyc).toBeCloseTo(16_384);
+      expect(view.scopes.rom.vramWritesPerMcyc).toBeCloseTo(16_384);
+      expect(view.scopes.manual.vramWritesPerMcyc).toBeCloseTo(16_384);
+      expect(c.getLiveVramHudState().sinceResetWritesPerMcyc).toBeCloseTo(16_384);
+    }
+
+    // At 1.00 MHz (1M cycles in 1 s), VRAM / Mcyc equals VRAM Rate numerically.
+    expect(ref1s.getSnapshot().scopes.sinceReset.vramWritesPerMcyc).toBeCloseTo(
+      ref1s.getSnapshot().scopes.sinceReset.vramWritesPerSec,
+    );
+  });
+
+  it('excludes pure WAITING_KBD buckets from VRAM / Mcyc while averaging active 0-write seconds', () => {
+    const collector = new StatsCollector();
+    collector.setVramCountingEnabled(true);
+    collector.onRomLoaded();
+
+    // Second 1: 1M cycles, 10k writes -> 10,000 w/Mcyc.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 10_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    // Second 2: pure WAITING_KBD -> last1s vramCycles = 0n, trim5s stays 10,000 w/Mcyc.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.WAITING_KBD,
+        cycles: 1_000_000n,
+        vramWrites: 10_000n,
+        activeExecMs: 1_000,
+        kbdIdleMs: 0,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+    collector.tick(2_000);
+    let view = collector.getSnapshot();
+    expect(view.scopes.last1s.vramCycles).toBe(0n);
+    expect(view.scopes.trim5s.vramWritesPerMcyc).toBeCloseTo(10_000);
+
+    // Second 3: active compute-only (1M cycles, 0 writes) -> 0 w/Mcyc, averages with 10k -> 5,000.
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 2_000_000n,
+        vramWrites: 10_000n,
+        activeExecMs: 2_000,
+        kbdIdleMs: 1_000,
+        statsEpoch: 1,
+      }),
+      3_000,
+      false,
+    );
+    view = collector.getSnapshot();
+    expect(view.scopes.last1s.vramCycles).toBe(1_000_000n);
+    expect(view.scopes.last1s.vramWritesPerMcyc).toBe(0);
+    expect(view.scopes.trim5s.vramWritesPerMcyc).toBeCloseTo(5_000);
+    expect(view.scopes.sinceReset.vramWritesPerMcyc).toBeCloseTo(5_000);
+  });
+
+  it('never dilutes vramCycles across a mid-bucket toggle ON boundary', () => {
+    const collector = new StatsCollector();
+    collector.onRomLoaded();
+
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 500_000n,
+        vramWrites: 50_000n,
+        activeExecMs: 250,
+        statsEpoch: 1,
+      }),
+      250,
+      false,
+    );
+    collector.setVramCountingEnabled(true);
+    collector.onSnapshot(
+      makeSnap({
+        actualRunState: ActualRunState.RUNNING,
+        cycles: 1_000_000n,
+        vramWrites: 54_000n,
+        activeExecMs: 1_000,
+        statsEpoch: 1,
+      }),
+      1_000,
+      false,
+    );
+
+    const view = collector.getSnapshot();
+    expect(view.scopes.sinceReset.vramCycles).toBe(500_000n);
+    expect(view.scopes.sinceReset.vramWrites).toBe(4_000n);
+    expect(view.scopes.sinceReset.vramWritesPerMcyc).toBeCloseTo(8_000);
+    expect(view.scopes.last1s.vramWritesPerMcyc).toBeCloseTo(8_000);
   });
 });

@@ -24,6 +24,8 @@ import {
   formatPeakFrequency,
   formatVramCount,
   formatVramDualRate,
+  formatVramPerCycleBreakdown,
+  formatVramPerMcyc,
   formatVramRate,
   resolveStableFrequencyUnit,
   type FrequencyUnit,
@@ -76,6 +78,7 @@ export type StatsRowId =
   | 'runTime'
   | 'vramRate'
   | 'peakVram'
+  | 'vramPerMcyc'
   | 'vramWrites';
 
 const ALL_ROWS: readonly StatsRowId[] = [
@@ -90,10 +93,16 @@ const ALL_ROWS: readonly StatsRowId[] = [
   'runTime',
   'vramRate',
   'peakVram',
+  'vramPerMcyc',
   'vramWrites',
 ];
 
-const VRAM_ROWS: ReadonlySet<StatsRowId> = new Set(['vramRate', 'peakVram', 'vramWrites']);
+const VRAM_ROWS: ReadonlySet<StatsRowId> = new Set([
+  'vramRate',
+  'peakVram',
+  'vramPerMcyc',
+  'vramWrites',
+]);
 
 const CALIBRATE_COOLDOWN_MS = 300;
 
@@ -152,6 +161,8 @@ export function formatStatsCellValue(
     case 'peakVram':
       if (col === 'last1s') return '—';
       return s.peakVramWritesPerSec > 0 ? formatVramRate(s.peakVramWritesPerSec, vramUnit) : '—';
+    case 'vramPerMcyc':
+      return s.vramCycles > 0n ? formatVramPerMcyc(s.vramWritesPerMcyc, vramUnit) : '—';
     case 'vramWrites':
       return s.vramRunTimeMs > 0 || s.vramWrites > 0n
         ? formatVramCount(s.vramWrites, vramUnit)
@@ -248,6 +259,9 @@ function formatCellTooltip(
         ? 'Highest 1 s wall VRAM write rate in the current 5 s window'
         : 'Highest 1 s sliding VRAM write rate (or full run if < 1 s, ≥ 50 ms), excluding KBD idle';
     return `${formatVramDualRate(s.peakVramWritesPerSec)}\n${desc}`;
+  }
+  if (row === 'vramPerMcyc' && s.vramCycles > 0n) {
+    return `${formatVramPerCycleBreakdown(s.vramWritesPerMcyc)}\nSpeed-, engine-, and pacing-independent (equals rate on a 1 MHz Hack CPU)`;
   }
   if (row === 'vramWrites' && (s.vramRunTimeMs > 0 || s.vramWrites > 0n)) {
     return `${s.vramWrites.toLocaleString('en-US')} words (${formatVramCount(s.vramWrites, 'screens')}; 8,192 words = 1 full screen)`;
