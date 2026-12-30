@@ -1516,4 +1516,107 @@ describe('WasmJitRuntime', () => {
     };
     expect(runBatch(true)).toEqual(runBatch(false));
   });
+
+  it('matches Interpreter bit- and cycle-exactly with out-of-line Guard fallbacks across modes and dispatch paths', () => {
+    const rom = assembleHackAsm(
+      `
+      @100
+      D=A
+      @R1
+      M=D
+      @200
+      D=A
+      @R2
+      M=D
+      (CALLER)
+      @R0
+      M=M+1
+      @CALLEE
+      0;JMP
+      (CALLEE)
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=M+D
+      @R1
+      M=M+1
+      @R0
+      D=M
+      @CALLER
+      D;JGT
+      (DONE)
+      @DONE
+      0;JMP
+      `,
+      'ool-guard-fallback',
+    );
+
+    const configs = [
+      { mode: IllegalAccessMode.IGNORE, tail: true, direct: true, bg: false },
+      { mode: IllegalAccessMode.IGNORE, tail: true, direct: false, bg: false },
+      { mode: IllegalAccessMode.IGNORE, tail: false, direct: false, bg: false },
+      { mode: IllegalAccessMode.IGNORE, tail: true, direct: true, bg: true },
+      { mode: IllegalAccessMode.WARN, tail: true, direct: true, bg: false },
+      { mode: IllegalAccessMode.STOP, tail: true, direct: true, bg: false },
+    ];
+
+    for (const cfg of configs) {
+      if (cfg.tail && !detectWasmCapabilities().tailCall) continue;
+      const label = `mode=${cfg.mode} tail=${cfg.tail} direct=${cfg.direct} bg=${cfg.bg}`;
+
+      const refAlloc = createSharedMemory(false);
+      const refViews = attachMemoryViews(refAlloc.buffer, false);
+      refViews.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = cfg.mode;
+      const refCpu = new HackInterpreter(refViews);
+      refCpu.loadRom(rom.instructions);
+      refViews.ram[100] = 3;
+      refViews.ram[101] = 4;
+      refViews.ram[200] = 10;
+      refCpu.runCycles(40, false);
+      refViews.ram[1] = 1500;
+      refViews.ram[1500] = 5;
+      refCpu.runCycles(500, false);
+      refViews.ram[1] = 2500;
+      refViews.ram[2500] = 9;
+      refCpu.runCycles(2_000, false);
+
+      const alloc = createSharedMemory(false);
+      const views = attachMemoryViews(alloc.buffer, false);
+      views.ctrl[CtrlIndex.ILLEGAL_ACCESS_MODE] = cfg.mode;
+      if (!alloc.wasmMemory) throw new Error('Expected wasmMemory');
+      const cpu = new HackInterpreter(views);
+      const wasm = new WasmJitRuntime(
+        views,
+        cpu,
+        alloc.wasmMemory,
+        { maxAcyclicBlocks: 1, maxContinuationHops: 0, enableLinearFusion: false },
+        {
+          forceDisableTailCalls: !cfg.tail,
+          forceDisableDirectCalls: !cfg.direct,
+          outOfLineGuardFallback: true,
+        },
+      );
+      cpu.loadRom(rom.instructions);
+      wasm.onRomLoaded(rom.instructions.length);
+      views.ram[100] = 3;
+      views.ram[101] = 4;
+      views.ram[200] = 10;
+
+      if (cfg.bg) {
+        wasm.compileBackgroundBatch(64);
+      }
+      wasm.runCycles(40, true);
+      wasm.relinkHotRegions();
+      views.ram[1] = 1500;
+      views.ram[1500] = 5;
+      wasm.runCycles(500, true);
+      views.ram[1] = 2500;
+      views.ram[2500] = 9;
+      wasm.runCycles(2_000, true);
+
+      assertMatches(refCpu, cpu, label);
+    }
+  });
 });

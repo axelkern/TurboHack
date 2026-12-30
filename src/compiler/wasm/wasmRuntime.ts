@@ -102,6 +102,7 @@ export interface WasmJitRuntimeOptions {
   readonly mmioBus?: MmioBus | null;
   readonly enableBranchProfile?: boolean;
   readonly enableEntryDProfile?: boolean;
+  readonly outOfLineGuardFallback?: boolean;
 }
 
 type WasmDispatchFn = (pc: number, a: number, d: number, budget: number) => number;
@@ -229,6 +230,7 @@ export class WasmJitRuntime {
   private readonly enableDirectCalls: boolean;
   private readonly enableBranchProfile: boolean;
   private readonly enableEntryDProfile: boolean;
+  private readonly outOfLineGuardFallback: boolean;
   private readonly scratch: Int32Array;
   private readonly caches = new Map<number, WasmProfileCache>();
 
@@ -275,6 +277,7 @@ export class WasmJitRuntime {
     this.enableDirectCalls = this.useTailCalls && !runtimeOptions?.forceDisableDirectCalls;
     this.enableBranchProfile = runtimeOptions?.enableBranchProfile === true;
     this.enableEntryDProfile = runtimeOptions?.enableEntryDProfile === true;
+    this.outOfLineGuardFallback = runtimeOptions?.outOfLineGuardFallback !== false;
     this.scratch = new Int32Array(views.buffer, WASM_SCRATCH_OFFSET, WASM_SCRATCH_INT32_LEN);
     this.planOptions = planOptions;
     this.mmioBus = runtimeOptions?.mmioBus ?? null;
@@ -757,6 +760,7 @@ export class WasmJitRuntime {
       isSharedMemory: this.isSharedMemory,
       useTailCalls: this.useTailCalls,
       enableDirectCalls: allowDirectCalls && this.enableDirectCalls,
+      outOfLineGuardFallback: this.outOfLineGuardFallback,
       ...(this.analysis ? { killsA: this.analysis.killsA, killsD: this.analysis.killsD } : {}),
     });
     const mod = new WebAssembly.Module(binary as BufferSource);

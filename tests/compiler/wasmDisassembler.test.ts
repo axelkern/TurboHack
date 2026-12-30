@@ -471,4 +471,77 @@ describe('wasmDisassembler', () => {
     const setsWithFwd = (disassembleWasmToWat(withFwd).match(/local\.set/g) ?? []).length;
     expect(setsWithFwd).toBeLessThan(setsNoFwd);
   });
+
+  it('splits top-level Guard fallbacks out-of-line for smaller hot functions', () => {
+    const rom = assembleHackAsm(
+      `
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=D
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=M+D
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=M+D
+      @R1
+      A=M
+      D=M
+      @R2
+      A=M
+      M=M+D
+      (DONE)
+      @DONE
+      0;JMP
+      `,
+      'ool-guard.asm',
+    );
+    const liveRam = new Int16Array(32768);
+    liveRam[1] = 200;
+    liveRam[2] = 300;
+    const analysis = analyzeRom(rom.instructions, rom.instructions.length);
+    const prof = makeCompileProfile(IllegalAccessMode.IGNORE, false, false, false);
+    const reg = compileRegion(rom.instructions, rom.instructions.length, analysis, 0, prof, {
+      liveRam,
+    });
+    expect(reg.structured.body.kind).toBe('Guard');
+
+    const inlineBytes = emitWasmRegionBatch(
+      [{ entryPc: 0, structured: reg.structured, profile: prof }],
+      { isSharedMemory: false, useTailCalls: true, outOfLineGuardFallback: false },
+    );
+    const oolTailBytes = emitWasmRegionBatch(
+      [{ entryPc: 0, structured: reg.structured, profile: prof }],
+      { isSharedMemory: false, useTailCalls: true, outOfLineGuardFallback: true },
+    );
+    const oolCallBytes = emitWasmRegionBatch(
+      [{ entryPc: 0, structured: reg.structured, profile: prof }],
+      { isSharedMemory: false, useTailCalls: false, outOfLineGuardFallback: true },
+    );
+
+    const inlineWat = disassembleWasmToWat(inlineBytes);
+    const oolTailWat = disassembleWasmToWat(oolTailBytes);
+    const oolCallWat = disassembleWasmToWat(oolCallBytes);
+
+    expect(inlineWat).not.toContain('(func $func_1');
+    expect(oolTailWat).toContain('(func $func_1');
+    expect(oolTailWat).toContain('return_call $func_1');
+    expect(oolCallWat).toContain('(func $func_1');
+    expect(oolCallWat).toMatch(/call \$func_1\s+return/);
+
+    // Hot region function shrinks when fallbackBranch moves out-of-line.
+    const inlineHot = inlineWat.split('(func $region_pc_0')[1] ?? '';
+    const oolHot =
+      (oolTailWat.split('(func $region_pc_0')[1] ?? '').split('(func $func_1')[0] ?? '';
+    expect(oolHot.length).toBeLessThan(inlineHot.length);
+  });
 });

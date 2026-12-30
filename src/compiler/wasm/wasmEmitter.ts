@@ -37,6 +37,7 @@ import {
 } from '../runtimeUtils.js';
 import type {
   ColdExitValues,
+  GuardCheck,
   StructuredNode,
   StructuredRegion,
 } from '../structurer/structuredIr.js';
@@ -94,6 +95,7 @@ export interface WasmBatchOptions {
   readonly useTailCalls: boolean;
   readonly enableDirectCalls?: boolean;
   readonly enableStackForwarding?: boolean;
+  readonly outOfLineGuardFallback?: boolean;
   readonly killsA?: Uint8Array;
   readonly killsD?: Uint8Array;
 }
@@ -609,6 +611,32 @@ interface ActivePromotedLoop {
   readonly slots: readonly PromotedLocalInfo[];
 }
 
+function hasLoopNode(node: StructuredNode): boolean {
+  switch (node.kind) {
+    case 'Loop':
+    case 'DispatchLoop':
+      return true;
+    case 'Seq':
+      for (const child of node.nodes) {
+        if (hasLoopNode(child)) return true;
+      }
+      return false;
+    case 'If':
+      return (
+        hasLoopNode(node.thenBranch) || (node.elseBranch ? hasLoopNode(node.elseBranch) : false)
+      );
+    case 'Guard':
+      return hasLoopNode(node.fastBranch) || hasLoopNode(node.fallbackBranch);
+    case 'SwitchPc':
+      for (const c of node.cases) {
+        if (hasLoopNode(c.branch)) return true;
+      }
+      return hasLoopNode(node.fallbackBranch);
+    default:
+      return false;
+  }
+}
+
 function emitRegionBody(
   item: WasmRegionBatchItem,
   useTailCalls: boolean,
@@ -617,6 +645,10 @@ function emitRegionBody(
   enableStackForwarding: boolean,
   killsA?: Uint8Array,
   killsD?: Uint8Array,
+  topGuardFallbackFuncIdx = -1,
+  bodyOverride?: StructuredNode,
+  initialInGuardFallback = false,
+  suppressHotProfile = false,
 ): Uint8Array {
   const { entryPc, structured, profile, emitOptions } = item;
   const isWarnMode = profile.illegalAccessMode === IllegalAccessMode.WARN;
@@ -624,12 +656,21 @@ function emitRegionBody(
   const pluginsEnabled = profile.pluginsEnabled;
   const profileIndirectExits = emitOptions?.profileIndirectExits === true;
   const reportGuardFallback = emitOptions?.reportGuardFallback !== false;
-  const hotProfile = emitOptions?.hotProfile;
+  const hotProfile = suppressHotProfile ? undefined : emitOptions?.hotProfile;
   const coldExitMonitor = emitOptions?.coldExitMonitor;
-  const scan = collectWasmTreeAnalysis(structured.body, profile);
+  const topGuard =
+    bodyOverride === undefined &&
+    topGuardFallbackFuncIdx >= 0 &&
+    structured.body.kind === 'Guard' &&
+    structured.body.checks.length > 0
+      ? structured.body
+      : null;
+  const rootBody = bodyOverride ?? (topGuard ? topGuard.fastBranch : structured.body);
+  const scan = collectWasmTreeAnalysis(rootBody, profile);
+  const bodyHasLoop = hasLoopNode(rootBody);
   // Disable single-budget inlining in STOP mode so LOCAL_BUDGET stays exact at faulting ops.
   const inlineSingleBudget =
-    !structured.hasLoop && scan.totalAddCycles === 1 && scan.opsBlockCount === 1 && !isStopMode;
+    !bodyHasLoop && scan.totalAddCycles === 1 && scan.opsBlockCount === 1 && !isStopMode;
 
   const code = new WasmCodeWriter(256);
   let nextLocal = FIRST_EXTRA_LOCAL;
@@ -2050,6 +2091,105 @@ function emitRegionBody(
     }
   };
 
+  const emitGuardChecksAndScopes = (
+    checks: readonly GuardCheck[],
+    fastBranch: StructuredNode,
+  ): { readonly pushed: number; readonly activateFastGuardScopes: () => void } => {
+    const rangeLocals = new Map<number, number>();
+    const newBounds = new Map<number, GuardRangeBound>();
+
+    for (const chk of checks) {
+      if (chk.kind === 'Range') {
+        if (!rangeLocals.has(chk.ramAddr)) {
+          const gLocal = allocLocal();
+          emitRamLoadConst(chk.ramAddr);
+          code.localSet(gLocal);
+          rangeLocals.set(chk.ramAddr, gLocal);
+        }
+        const prevBound = newBounds.get(chk.ramAddr) ?? guardRangeBounds.get(chk.ramAddr);
+        if (prevBound) {
+          newBounds.set(chk.ramAddr, {
+            minInclusive: Math.max(prevBound.minInclusive, chk.minInclusive),
+            maxExclusive: Math.min(prevBound.maxExclusive, chk.maxExclusive),
+          });
+        } else {
+          newBounds.set(chk.ramAddr, {
+            minInclusive: chk.minInclusive,
+            maxExclusive: chk.maxExclusive,
+          });
+        }
+      }
+    }
+
+    let pushed = 0;
+    for (const chk of checks) {
+      if (chk.kind === 'RegEq') {
+        code.localGet(chk.slot === LocalSlot.A ? LOCAL_A : LOCAL_D);
+        code.i32Const(chk.expectedValue | 0);
+        code.op(WasmOp.I32_EQ);
+      } else if (chk.kind === 'Eq') {
+        emitRamLoadConst(chk.ramAddr);
+        code.i32Const(chk.expectedValue | 0);
+        code.op(WasmOp.I32_EQ);
+      } else if (chk.kind === 'Disjoint') {
+        const gA = rangeLocals.get(chk.ramAddrA);
+        const gB = rangeLocals.get(chk.ramAddrB);
+        if (gA !== undefined) code.localGet(gA);
+        else emitRamLoadConst(chk.ramAddrA);
+        if (gB !== undefined) code.localGet(gB);
+        else emitRamLoadConst(chk.ramAddrB);
+        code.op(WasmOp.I32_SUB);
+        const lo = chk.minOffB - chk.maxOffA;
+        if (lo !== 0) {
+          code.i32Const(lo);
+          code.op(WasmOp.I32_SUB);
+        }
+        const width = chk.maxOffB - chk.minOffA - lo;
+        code.i32Const(width);
+        code.op(WasmOp.I32_GT_U);
+      } else {
+        if (chk.maxExclusive <= chk.minInclusive) {
+          code.i32Const(0);
+        } else {
+          const gLocal = rangeLocals.get(chk.ramAddr);
+          if (gLocal !== undefined) code.localGet(gLocal);
+          else emitRamLoadConst(chk.ramAddr);
+          if (chk.minInclusive !== 0) {
+            code.i32Const(chk.minInclusive);
+            code.op(WasmOp.I32_SUB);
+          }
+          code.i32Const(chk.maxExclusive - chk.minInclusive);
+          code.op(WasmOp.I32_LT_U);
+        }
+      }
+      if (pushed > 0) {
+        code.op(WasmOp.I32_AND);
+      }
+      pushed++;
+    }
+
+    const usedGuardBases = collectUsedGuardBases(fastBranch);
+    const activateFastGuardScopes = (): void => {
+      for (const [ramAddr, b] of newBounds) {
+        guardRangeBounds.set(ramAddr, b);
+      }
+      for (const [ramAddr, gLocal] of rangeLocals) {
+        guardRamLocals.set(ramAddr & 0xffff, gLocal);
+        guardBaseLocals.set(ramAddr, gLocal);
+        if (usedGuardBases.has(ramAddr) && !guardByteBaseLocals.has(ramAddr)) {
+          const gByteLocal = allocLocal();
+          code.localGet(gLocal);
+          code.i32Const(1);
+          code.op(WasmOp.I32_SHL);
+          code.localSet(gByteLocal);
+          guardByteBaseLocals.set(ramAddr, gByteLocal);
+        }
+      }
+    };
+
+    return { pushed, activateFastGuardScopes };
+  };
+
   const emitNode = (
     node: StructuredNode,
     inGuardFallback = false,
@@ -2536,97 +2676,10 @@ function emitRegionBody(
         const savedGuardByteBase = new Map(guardByteBaseLocals);
         const savedGuardBounds = new Map(guardRangeBounds);
         const savedGuardPtrs = new Map(guardPtrOrigins);
-        const rangeLocals = new Map<number, number>();
-        const newBounds = new Map<number, GuardRangeBound>();
-
-        for (const chk of node.checks) {
-          if (chk.kind === 'Range') {
-            if (!rangeLocals.has(chk.ramAddr)) {
-              const gLocal = allocLocal();
-              emitRamLoadConst(chk.ramAddr);
-              code.localSet(gLocal);
-              rangeLocals.set(chk.ramAddr, gLocal);
-            }
-            const prevBound = newBounds.get(chk.ramAddr) ?? guardRangeBounds.get(chk.ramAddr);
-            if (prevBound) {
-              newBounds.set(chk.ramAddr, {
-                minInclusive: Math.max(prevBound.minInclusive, chk.minInclusive),
-                maxExclusive: Math.min(prevBound.maxExclusive, chk.maxExclusive),
-              });
-            } else {
-              newBounds.set(chk.ramAddr, {
-                minInclusive: chk.minInclusive,
-                maxExclusive: chk.maxExclusive,
-              });
-            }
-          }
-        }
-
-        let pushed = 0;
-        for (const chk of node.checks) {
-          if (chk.kind === 'RegEq') {
-            code.localGet(chk.slot === LocalSlot.A ? LOCAL_A : LOCAL_D);
-            code.i32Const(chk.expectedValue | 0);
-            code.op(WasmOp.I32_EQ);
-          } else if (chk.kind === 'Eq') {
-            emitRamLoadConst(chk.ramAddr);
-            code.i32Const(chk.expectedValue | 0);
-            code.op(WasmOp.I32_EQ);
-          } else if (chk.kind === 'Disjoint') {
-            const gA = rangeLocals.get(chk.ramAddrA);
-            const gB = rangeLocals.get(chk.ramAddrB);
-            if (gA !== undefined) code.localGet(gA);
-            else emitRamLoadConst(chk.ramAddrA);
-            if (gB !== undefined) code.localGet(gB);
-            else emitRamLoadConst(chk.ramAddrB);
-            code.op(WasmOp.I32_SUB);
-            const lo = chk.minOffB - chk.maxOffA;
-            if (lo !== 0) {
-              code.i32Const(lo);
-              code.op(WasmOp.I32_SUB);
-            }
-            const width = chk.maxOffB - chk.minOffA - lo;
-            code.i32Const(width);
-            code.op(WasmOp.I32_GT_U);
-          } else {
-            if (chk.maxExclusive <= chk.minInclusive) {
-              code.i32Const(0);
-            } else {
-              const gLocal = rangeLocals.get(chk.ramAddr);
-              if (gLocal !== undefined) code.localGet(gLocal);
-              else emitRamLoadConst(chk.ramAddr);
-              if (chk.minInclusive !== 0) {
-                code.i32Const(chk.minInclusive);
-                code.op(WasmOp.I32_SUB);
-              }
-              code.i32Const(chk.maxExclusive - chk.minInclusive);
-              code.op(WasmOp.I32_LT_U);
-            }
-          }
-          if (pushed > 0) {
-            code.op(WasmOp.I32_AND);
-          }
-          pushed++;
-        }
-
-        const usedGuardBases = collectUsedGuardBases(node.fastBranch);
-        const activateFastGuardScopes = (): void => {
-          for (const [ramAddr, b] of newBounds) {
-            guardRangeBounds.set(ramAddr, b);
-          }
-          for (const [ramAddr, gLocal] of rangeLocals) {
-            guardRamLocals.set(ramAddr & 0xffff, gLocal);
-            guardBaseLocals.set(ramAddr, gLocal);
-            if (usedGuardBases.has(ramAddr) && !guardByteBaseLocals.has(ramAddr)) {
-              const gByteLocal = allocLocal();
-              code.localGet(gLocal);
-              code.i32Const(1);
-              code.op(WasmOp.I32_SHL);
-              code.localSet(gByteLocal);
-              guardByteBaseLocals.set(ramAddr, gByteLocal);
-            }
-          }
-        };
+        const { pushed, activateFastGuardScopes } = emitGuardChecksAndScopes(
+          node.checks,
+          node.fastBranch,
+        );
 
         if (pushed === 0) {
           activateFastGuardScopes();
@@ -3019,7 +3072,33 @@ function emitRegionBody(
     }
   }
 
-  emitNode(structured.body);
+  if (topGuard !== null) {
+    const { pushed, activateFastGuardScopes } = emitGuardChecksAndScopes(
+      topGuard.checks,
+      topGuard.fastBranch,
+    );
+    if (pushed > 0) {
+      code.op(WasmOp.I32_EQZ);
+      code.ifVoid();
+      pushFrame({ kind: 'if' });
+      code.localGet(LOCAL_PC);
+      code.localGet(LOCAL_A);
+      code.localGet(LOCAL_D);
+      code.localGet(LOCAL_BUDGET);
+      if (useTailCalls) {
+        code.returnCall(topGuardFallbackFuncIdx);
+      } else {
+        code.call(topGuardFallbackFuncIdx);
+        code.ret();
+      }
+      popFrame();
+      code.end();
+    }
+    activateFastGuardScopes();
+    emitNode(topGuard.fastBranch, false, false, false);
+  } else {
+    emitNode(rootBody, initialInGuardFallback, false, false);
+  }
   code.op(WasmOp.UNREACHABLE);
   code.end();
 
@@ -3080,6 +3159,12 @@ export function emitWasmRegionBatch(
   const elemSegments: Uint8Array[] = [];
   const useDirectCalls = options.useTailCalls && options.enableDirectCalls !== false;
   const directTargetFuncIdx = useDirectCalls ? new Map<number, number>() : null;
+  const useOutOfLineGuard = options.outOfLineGuardFallback !== false;
+  const coldFallbackJobs: {
+    readonly item: WasmRegionBatchItem;
+    readonly fallbackNode: StructuredNode;
+  }[] = [];
+  const coldFuncIdxByItem: number[] = new Array<number>(items.length).fill(-1);
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -3103,11 +3188,23 @@ export function emitWasmRegionBatch(
     ) {
       directTargetFuncIdx.set(pc, funcIdx);
     }
+    if (
+      useOutOfLineGuard &&
+      item.structured.body.kind === 'Guard' &&
+      item.structured.body.checks.length > 0
+    ) {
+      const coldIdx = nextImportFuncIdx + items.length + coldFallbackJobs.length;
+      coldFuncIdxByItem[i] = coldIdx;
+      funcTypeIndices.push(new Uint8Array([0]));
+      coldFallbackJobs.push({ item, fallbackNode: item.structured.body.fallbackBranch });
+    }
   }
 
   const enableStackForwarding = options.enableStackForwarding !== false;
   const bodies: Uint8Array[] = [];
-  for (const item of items) {
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
     bodies.push(
       emitRegionBody(
         item,
@@ -3117,6 +3214,24 @@ export function emitWasmRegionBatch(
         enableStackForwarding,
         options.killsA,
         options.killsD,
+        coldFuncIdxByItem[i] ?? -1,
+      ),
+    );
+  }
+  for (const job of coldFallbackJobs) {
+    bodies.push(
+      emitRegionBody(
+        job.item,
+        options.useTailCalls,
+        importIndices,
+        directTargetFuncIdx,
+        enableStackForwarding,
+        options.killsA,
+        options.killsD,
+        -1,
+        job.fallbackNode,
+        true,
+        true,
       ),
     );
   }
