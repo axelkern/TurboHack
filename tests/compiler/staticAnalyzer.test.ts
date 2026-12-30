@@ -13,6 +13,7 @@ import {
   NO_CONST_A,
   planAcyclicContinuation,
   planRegionAt,
+  resolveEffectiveMaxAcyclicBlocks,
   shouldInlineSuccessor,
 } from '../../src/compiler/analyzer/staticAnalyzer.js';
 import { assembleHackAsm } from '../../src/platforms/hack/assembler.js';
@@ -403,5 +404,94 @@ describe('staticAnalyzer', () => {
     expect(
       analyzeConstantTripSelfLoop(rom.instructions, analysis, pcOf('RAM_LOOP'), 3, 8),
     ).toBeNull();
+  });
+
+  it('resolves adaptive maxAcyclicBlocks strictly for compact dense tiny-block CFGs', () => {
+    const rom = assembleHackAsm(`
+      @R0
+      M=1
+      (DONE)
+      @DONE
+      0;JMP
+    `);
+    const base = analyzeRom(rom.instructions, rom.instructions.length);
+    const baseBlock = base.blocks[0];
+    if (!baseBlock) {
+      throw new Error('Expected at least one basic block');
+    }
+    const fakeAnalysis = (romLength: number, blockCount: number): typeof base => ({
+      ...base,
+      romLength,
+      blocks: Array.from({ length: blockCount }, () => baseBlock),
+    });
+
+    // Dense tiny-block ROMs (avg <= 6 instrs/block, <= 6000 blocks) -> boost to 64.
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(3668, 1514),
+        DEFAULT_REGION_PLAN_OPTIONS,
+        false,
+      ),
+    ).toBe(64);
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(10909, 4555),
+        DEFAULT_REGION_PLAN_OPTIONS,
+        false,
+      ),
+    ).toBe(64);
+    // Large dense CFGs (> 6000 blocks, e.g. Hackenstein3d and Chess) -> stay at 32.
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(23571, 10065),
+        DEFAULT_REGION_PLAN_OPTIONS,
+        false,
+      ),
+    ).toBe(32);
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(31562, 14278),
+        DEFAULT_REGION_PLAN_OPTIONS,
+        false,
+      ),
+    ).toBe(32);
+    // Normal-density ROM (avg 15 instrs/block) -> stays at 32.
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(13423, 892),
+        DEFAULT_REGION_PLAN_OPTIONS,
+        false,
+      ),
+    ).toBe(32);
+    // Explicit override and feature flag off are always respected.
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(3668, 1514),
+        { ...DEFAULT_REGION_PLAN_OPTIONS, maxAcyclicBlocks: 16 },
+        true,
+      ),
+    ).toBe(16);
+    expect(
+      resolveEffectiveMaxAcyclicBlocks(
+        fakeAnalysis(3668, 1514),
+        { ...DEFAULT_REGION_PLAN_OPTIONS, enableAdaptiveAcyclicBlocks: false },
+        false,
+      ),
+    ).toBe(32);
+
+    // End-to-end planRegionAt check on a compact 40-block tiny-block chain (2 instrs/block).
+    const chainLines: string[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      chainLines.push(`(B${i})`, `@B${i + 1}`, '0;JMP');
+    }
+    chainLines.push('(B40)', '@B40', '0;JMP');
+    const chainRom = assembleHackAsm(chainLines.join('\n'));
+    const chainAnalysis = analyzeRom(chainRom.instructions, chainRom.instructions.length);
+    const adaptivePlan = planRegionAt(chainRom.instructions, chainAnalysis, 0);
+    const cappedPlan = planRegionAt(chainRom.instructions, chainAnalysis, 0, {
+      enableAdaptiveAcyclicBlocks: false,
+    });
+    expect(adaptivePlan.blocks.length).toBeGreaterThan(32);
+    expect(cappedPlan.blocks.length).toBe(32);
   });
 });

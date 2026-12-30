@@ -2,7 +2,7 @@
  * Purpose: Whole-ROM static analyzer performing basic-block discovery, CFG construction,
  * bit-level A/D register liveness, Cooper-Harvey-Kennedy dominators, natural loop detection,
  * and bounded region planning (including dynamic mid-block suffix entries).
- * Public API: analyzeRom(), planRegionAt(), BasicBlock, NaturalLoop, RegionPlan, RomStaticAnalysis.
+ * Public API: analyzeRom(), planRegionAt(), resolveEffectiveMaxAcyclicBlocks(), BasicBlock, NaturalLoop, RegionPlan, RomStaticAnalysis.
  * Usage: const analysis = analyzeRom(rom, romLength); const plan = planRegionAt(rom, analysis, pc);
  */
 
@@ -29,6 +29,9 @@ export const MAX_LOOP_REGION_BLOCKS = 24;
 export const MAX_LOOP_REGION_INSTRS = 256;
 export const MAX_ACYCLIC_REGION_BLOCKS = 8;
 export const MAX_ACYCLIC_REGION_INSTRS = 128;
+export const ADAPTIVE_DENSE_MAX_ACYCLIC_BLOCKS = 64;
+export const ADAPTIVE_DENSE_MAX_AVG_BLOCK_INSTRS = 6;
+export const ADAPTIVE_DENSE_MAX_STATIC_BLOCKS = 6000;
 export const NO_CONST_A = 0x7fffffff;
 export const NO_CONST_D = NO_CONST_A;
 
@@ -73,6 +76,7 @@ export interface RegionPlanOptions {
   readonly enableGuardedPointerSsa: boolean;
   readonly enableGuardedTracing: boolean;
   readonly enableIndirectLoopClosing: boolean;
+  readonly enableAdaptiveAcyclicBlocks?: boolean;
   readonly branchlessSelectScope?: BranchlessSelectScope;
 }
 
@@ -87,6 +91,7 @@ export const DEFAULT_REGION_PLAN_OPTIONS: RegionPlanOptions = {
   enableGuardedPointerSsa: true,
   enableGuardedTracing: true,
   enableIndirectLoopClosing: true,
+  enableAdaptiveAcyclicBlocks: true,
   branchlessSelectScope: 'all',
 };
 
@@ -1096,6 +1101,28 @@ export function planAcyclicContinuation(
 }
 
 /**
+ * Resolves the effective acyclic block cap, raising it for compact tiny-block threaded ROMs
+ * (unless explicitly overridden or disabled) while capping giant CFGs to avoid compile blowup.
+ */
+export function resolveEffectiveMaxAcyclicBlocks(
+  analysis: RomStaticAnalysis,
+  opts: RegionPlanOptions,
+  hasExplicitMaxBlocks: boolean,
+): number {
+  if (hasExplicitMaxBlocks || opts.enableAdaptiveAcyclicBlocks === false) {
+    return opts.maxAcyclicBlocks;
+  }
+  const avgInstrsPerBlock = analysis.romLength / Math.max(1, analysis.blocks.length);
+  if (
+    avgInstrsPerBlock <= ADAPTIVE_DENSE_MAX_AVG_BLOCK_INSTRS &&
+    analysis.blocks.length <= ADAPTIVE_DENSE_MAX_STATIC_BLOCKS
+  ) {
+    return Math.max(opts.maxAcyclicBlocks, ADAPTIVE_DENSE_MAX_ACYCLIC_BLOCKS);
+  }
+  return opts.maxAcyclicBlocks;
+}
+
+/**
  * Selects a bounded compilation region starting at `entryPc`.
  * Automatically handles static loop headers, acyclic superblocks, and dynamic mid-block entries
  * (such as computed shift ladders).
@@ -1108,6 +1135,11 @@ export function planRegionAt(
   coldStaticIds?: ReadonlySet<number>,
 ): RegionPlan {
   const opts: RegionPlanOptions = { ...DEFAULT_REGION_PLAN_OPTIONS, ...options };
+  const effectiveMaxBlocks = resolveEffectiveMaxAcyclicBlocks(
+    analysis,
+    opts,
+    options?.maxAcyclicBlocks !== undefined,
+  );
   const pc = entryPc & 0x7fff;
   const staticBlockId = analysis.pcToBlockId[pc] ?? -1;
 
@@ -1180,7 +1212,7 @@ export function planRegionAt(
       pc,
       staticBlockId,
       new Set<number>(),
-      opts.maxAcyclicBlocks,
+      effectiveMaxBlocks,
       opts.maxAcyclicInstrs,
       opts,
       null,

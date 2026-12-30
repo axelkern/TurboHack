@@ -14,6 +14,7 @@ import {
   NO_CONST_D,
   planAcyclicContinuation,
   planRegionAt,
+  resolveEffectiveMaxAcyclicBlocks,
   type RegionBlockSpec,
   type RegionPlan,
   type RegionPlanOptions,
@@ -1125,9 +1126,17 @@ export function buildOptimizedRegion(
   profile: CompileProfile,
   options?: BuiltRegionOptions,
 ): BuiltRegionResult {
-  const planOptions: RegionPlanOptions = {
+  const mergedPlanOptions: RegionPlanOptions = {
     ...DEFAULT_REGION_PLAN_OPTIONS,
     ...options?.planOptions,
+  };
+  const planOptions: RegionPlanOptions = {
+    ...mergedPlanOptions,
+    maxAcyclicBlocks: resolveEffectiveMaxAcyclicBlocks(
+      analysis,
+      mergedPlanOptions,
+      options?.planOptions?.maxAcyclicBlocks !== undefined,
+    ),
   };
   const initialPlan = planRegionAt(rom, analysis, entryPc, planOptions);
   const rawInitialIr = liftRegion(rom, romLength, initialPlan, profile, 0);
@@ -1455,9 +1464,17 @@ export function compileRegion(
   profile: CompileProfile,
   options?: BuiltRegionOptions,
 ): CompiledRegionResult {
-  const planOptions: RegionPlanOptions = {
+  const mergedPlanOptions: RegionPlanOptions = {
     ...DEFAULT_REGION_PLAN_OPTIONS,
     ...options?.planOptions,
+  };
+  const planOptions: RegionPlanOptions = {
+    ...mergedPlanOptions,
+    maxAcyclicBlocks: resolveEffectiveMaxAcyclicBlocks(
+      analysis,
+      mergedPlanOptions,
+      options?.planOptions?.maxAcyclicBlocks !== undefined,
+    ),
   };
   const pc = entryPc & 0x7fff;
   const allowSpeculativeGuards = profile.speculativeGuards;
