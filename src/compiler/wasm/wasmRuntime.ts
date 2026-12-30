@@ -334,8 +334,8 @@ export class WasmJitRuntime {
     );
   }
 
-  /** Re-analyzes the loaded ROM and clears all compiled profile caches. */
-  onRomLoaded(romLength: number): void {
+  /** Re-analyzes the loaded ROM (or reuses `precomputedAnalysis`) and clears all compiled profile caches. */
+  onRomLoaded(romLength: number, precomputedAnalysis?: RomStaticAnalysis): void {
     this.caches.clear();
     this.jitCyclesExecuted = 0n;
     this.interpreterFallbackCycles = 0n;
@@ -349,7 +349,7 @@ export class WasmJitRuntime {
     this.deltaBatchLinkCount = 0;
     this.staleRelinkCount = 0;
     this.views.branchProfile.fill(0);
-    this.analysis = analyzeRom(this.views.rom, romLength);
+    this.analysis = precomputedAnalysis ?? analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
   }

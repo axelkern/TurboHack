@@ -259,6 +259,7 @@ export class TurboHackApp {
 
   private currentRom: HackRomImage | null = null;
   private currentSymbols: RomSymbolTable | null = null;
+  private romLoadGeneration = 0;
   private isRunning = false;
   private cpuHudVisible = false;
   private statusHudVisible = false;
@@ -1941,25 +1942,43 @@ export class TurboHackApp {
   }
 
   private async loadUploadedFile(file: File): Promise<void> {
+    const generation = ++this.romLoadGeneration;
     try {
       const text = await file.text();
+      if (generation !== this.romLoadGeneration) {
+        return;
+      }
       if (file.name.toLowerCase().endsWith('.hack')) {
         const rom = parseHackBinary(text, file.name);
-        await this.commitLoadedRom(rom, this.autoRunCheckbox.checked);
+        await this.commitLoadedRom(rom, this.autoRunCheckbox.checked, generation);
       } else {
-        await this.loadAsmSource(text, file.name, this.autoRunCheckbox.checked);
+        await this.loadAsmSource(text, file.name, this.autoRunCheckbox.checked, generation);
+      }
+      if (generation === this.romLoadGeneration) {
+        this.focusScreenKeyboard();
       }
     } catch (err) {
+      if (generation !== this.romLoadGeneration) {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Failed to load ROM file';
       this.announce(message);
     }
   }
 
-  private async loadAsmSource(source: string, name: string, autoStart: boolean): Promise<void> {
+  private async loadAsmSource(
+    source: string,
+    name: string,
+    autoStart: boolean,
+    generation = ++this.romLoadGeneration,
+  ): Promise<void> {
     try {
       const rom = assembleHackAsm(source, name);
-      await this.commitLoadedRom(rom, autoStart);
+      await this.commitLoadedRom(rom, autoStart, generation);
     } catch (err) {
+      if (generation !== this.romLoadGeneration) {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Failed to assemble ROM';
       this.announce(message);
     }
@@ -1975,7 +1994,14 @@ export class TurboHackApp {
     this.jitInspector?.setSymbols(this.currentSymbols);
   }
 
-  private async commitLoadedRom(rom: HackRomImage, autoStart: boolean): Promise<void> {
+  private async commitLoadedRom(
+    rom: HackRomImage,
+    autoStart: boolean,
+    generation = ++this.romLoadGeneration,
+  ): Promise<void> {
+    if (generation !== this.romLoadGeneration) {
+      return;
+    }
     this.currentRom = rom;
     this.currentSymbols = buildRomSymbolTable(rom, this.pluginsPanel?.getConfig());
     this.lastHostClockSeq = 0;
@@ -1994,6 +2020,9 @@ export class TurboHackApp {
     this.statsPanel?.clearFreqUnits();
     this.statsPanel?.render();
     await this.host?.loadRom(rom.instructions, autoStart);
+    if (generation !== this.romLoadGeneration) {
+      return;
+    }
     this.jitInspector?.onRomLoaded(rom, this.currentSymbols);
     if (this.committedPasteConfig.persistentOnReset) {
       this.committedPasteConfig = { ...this.committedPasteConfig, persistentOnReset: false };

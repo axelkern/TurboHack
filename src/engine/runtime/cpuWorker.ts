@@ -6,6 +6,7 @@
  * Usage: Spawned via `new Worker(new URL('./cpuWorker.ts', import.meta.url), { type: 'module' })`.
  */
 
+import { analyzeRom } from '../../compiler/analyzer/staticAnalyzer.js';
 import { JsJitRuntime } from '../../compiler/js/jsRuntime.js';
 import { isWasmJitSupported } from '../../compiler/wasm/wasmEncoder.js';
 import { WasmJitRuntime } from '../../compiler/wasm/wasmRuntime.js';
@@ -85,6 +86,7 @@ export type CpuWorkerInbound =
       readonly instructions: Uint16Array;
       readonly autoStart: boolean;
       readonly initialRam?: readonly InitialRamSegment[];
+      readonly commandSeq?: number;
     }
   | {
       readonly type: 'COMMAND';
@@ -92,6 +94,7 @@ export type CpuWorkerInbound =
       readonly arg0?: number;
       readonly arg1?: number;
       readonly arg2?: number;
+      readonly commandSeq?: number;
     }
   | {
       readonly type: 'SET_CONFIG';
@@ -128,6 +131,7 @@ export type CpuWorkerOutbound =
       readonly snapshot: CpuSnapshot;
       readonly warningLog?: WarningLogSnapshot;
       readonly pasteRemaining?: number;
+      readonly commandSeq?: number;
     }
   | { readonly type: 'VRAM'; readonly vramBytes: Uint8Array }
   | { readonly type: 'PASTE_NEED_DATA' }
@@ -175,6 +179,7 @@ let fallbackTimerId: ReturnType<typeof setTimeout> | null = null;
 const fallbackShadowVram = new Uint32Array(VRAM_U32_WORDS);
 let fallbackForceVram = true;
 let lastFallbackWarnSeq = -1;
+let lastFallbackCommandSeq = 0;
 let fallbackPendingPasteKeys: Uint16Array | null = null;
 let fallbackPendingPasteCursor = 0;
 let pendingInitialRam: readonly InitialRamSegment[] | undefined;
@@ -462,11 +467,13 @@ function processPendingCommands(nowMs: number): boolean {
       }
       pacing.reanchor(nowMs);
       clockMeter.start(nowMs, cpu.cycles, cpu.vramWrites);
+      setActualRunState(ActualRunState.RUNNING);
       break;
     }
     case CommandType.RESET: {
       halted = false;
       waitingKbd = false;
+      lastFallbackCommandSeq = 0;
       haltDetector.reset(true);
       const mode: ResetRamModeValue =
         arg0 === ResetRamMode.CLEAR || arg0 === ResetRamMode.RANDOM ? arg0 : ResetRamMode.KEEP;
@@ -509,6 +516,7 @@ function processPendingCommands(nowMs: number): boolean {
     case CommandType.FULL_RESET: {
       halted = false;
       waitingKbd = false;
+      lastFallbackCommandSeq = 0;
       haltDetector.reset(true);
       cpu.reset(ResetRamMode.CLEAR);
       clearFallbackPendingPaste();
@@ -611,6 +619,7 @@ function processPendingCommands(nowMs: number): boolean {
     case CommandType.LOAD_ROM: {
       halted = false;
       waitingKbd = false;
+      lastFallbackCommandSeq = 0;
       haltDetector.reset(true);
       const len = Math.max(0, Math.min(32768, arg0));
       cpu.romLength = len;
@@ -624,8 +633,9 @@ function processPendingCommands(nowMs: number): boolean {
       cpu.reset(ResetRamMode.CLEAR);
       clearFallbackPendingPaste();
       syncPasteClear(views);
-      jit?.onRomLoaded(len);
-      wasmJit?.onRomLoaded(len);
+      const sharedAnalysis = jit || wasmJit ? analyzeRom(views.rom, len) : undefined;
+      jit?.onRomLoaded(len, sharedAnalysis);
+      wasmJit?.onRomLoaded(len, sharedAnalysis);
       pollController.reset();
       activeBurstTracker.reset();
       resetWorkerStateTimers(true);
@@ -766,7 +776,6 @@ function runSabLoop(): void {
     if (desiredRun !== DesiredRunState.RUNNING || hasFault) {
       clockMeter.pause(nowMs);
       const execMode = Atomics.load(ctrl, CtrlIndex.EXECUTION_MODE);
-      publishCurrentSnapshot(nowMs, resolveEffectiveMode(execMode, currentTargetHz));
       setActualRunState(
         hasFault
           ? ActualRunState.STOPPED_ERROR
@@ -774,6 +783,7 @@ function runSabLoop(): void {
             ? ActualRunState.HALTED
             : ActualRunState.PAUSED,
       );
+      publishCurrentSnapshot(nowMs, resolveEffectiveMode(execMode, currentTargetHz));
 
       // Re-check command epoch before parking to close any wake race.
       if (Atomics.load(ctrl, CtrlIndex.COMMAND_EPOCH) !== lastCommandEpoch) {
@@ -981,8 +991,14 @@ function emitFallbackState(nowMs: number, execMode: number): void {
   }
   const pasteRemaining = getFallbackPasteRemaining();
   const outSnap: CpuWorkerOutbound = warningLog
-    ? { type: 'SNAPSHOT', snapshot, warningLog, pasteRemaining }
-    : { type: 'SNAPSHOT', snapshot, pasteRemaining };
+    ? {
+        type: 'SNAPSHOT',
+        snapshot,
+        warningLog,
+        pasteRemaining,
+        commandSeq: lastFallbackCommandSeq,
+      }
+    : { type: 'SNAPSHOT', snapshot, pasteRemaining, commandSeq: lastFallbackCommandSeq };
   self.postMessage(outSnap);
 
   // Diff VRAM and post frame only if modified.
@@ -1222,6 +1238,7 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
           : null;
       halted = false;
       waitingKbd = false;
+      lastFallbackCommandSeq = 0;
       haltDetector.reset(true);
       const initFeatures = views.ctrl[CtrlIndex.CPU_FEATURE_FLAGS] ?? 0;
       haltDetector.syncFlags(
@@ -1263,6 +1280,9 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
     }
     case 'LOAD_ROM': {
       if (!views || !cpu) break;
+      if (msg.commandSeq !== undefined) {
+        lastFallbackCommandSeq = msg.commandSeq;
+      }
       const len = Math.min(msg.instructions.length, 32768);
       views.rom.set(msg.instructions.subarray(0, len), 0);
       pendingInitialRam = msg.initialRam;
@@ -1275,6 +1295,9 @@ self.addEventListener('message', (event: MessageEvent<CpuWorkerInbound>) => {
     }
     case 'COMMAND': {
       if (!views) break;
+      if (msg.commandSeq !== undefined) {
+        lastFallbackCommandSeq = msg.commandSeq;
+      }
       views.ctrl[CtrlIndex.CMD_ARG0] = msg.arg0 ?? 0;
       views.ctrl[CtrlIndex.CMD_ARG1] = msg.arg1 ?? 0;
       views.ctrl[CtrlIndex.CMD_ARG2] = msg.arg2 ?? 0;

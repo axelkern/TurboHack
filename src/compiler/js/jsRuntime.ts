@@ -216,9 +216,9 @@ export class JsJitRuntime {
   }
 
   /**
-   * Re-analyzes the loaded ROM and clears all compiled profile caches.
+   * Re-analyzes the loaded ROM (or reuses `precomputedAnalysis`) and clears all compiled profile caches.
    */
-  onRomLoaded(romLength: number): void {
+  onRomLoaded(romLength: number, precomputedAnalysis?: RomStaticAnalysis): void {
     this.caches.clear();
     this.jitCyclesExecuted = 0n;
     this.interpreterFallbackCycles = 0n;
@@ -228,7 +228,7 @@ export class JsJitRuntime {
     this.branchProfileRecompileCount = 0;
     this.coldExitUnsplitCount = 0;
     this.entryDProfileRecompileCount = 0;
-    this.analysis = analyzeRom(this.views.rom, romLength);
+    this.analysis = precomputedAnalysis ?? analyzeRom(this.views.rom, romLength);
     this.views.status[StatusIndex.COMPILED_ROM_WORDS] = 0;
     this.resetSharedJitLog();
   }

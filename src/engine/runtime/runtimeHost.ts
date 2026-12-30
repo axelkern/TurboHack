@@ -82,6 +82,17 @@ export interface RuntimeHostCallbacks {
   readonly onPasteStatusChange?: (status: PasteQueueStatus) => void;
 }
 
+const DEFAULT_PAUSE_AND_WAIT_TIMEOUT_MS = 2_000;
+const DEFAULT_SETTLE_TIMEOUT_MS = 2_000;
+
+function isWorkerActiveRunState(state: number): boolean {
+  return (
+    state === ActualRunState.RUNNING ||
+    state === ActualRunState.SLEEPING_THROTTLED ||
+    state === ActualRunState.WAITING_KBD
+  );
+}
+
 /**
  * Coordinates the emulator workers, shared memory, display canvas, and input/paste streaming.
  */
@@ -110,6 +121,10 @@ export class RuntimeHost {
 
   private running = false;
   private waitingKbdIdle = false;
+  private minRunningAckEpoch = 0;
+  private fallbackCommandSeq = 0;
+  private minFallbackCommandSeq = 0;
+  private loadRomSeq = 0;
   private pluginsActive = false;
   private displayVisible = true;
   private highFrequencySnapshots = false;
@@ -322,6 +337,9 @@ export class RuntimeHost {
   private handleCpuMessage(msg: CpuWorkerOutbound): void {
     switch (msg.type) {
       case 'SNAPSHOT': {
+        if ((msg.commandSeq ?? 0) < this.minFallbackCommandSeq) {
+          break;
+        }
         if (msg.warningLog) {
           this.lastFallbackWarningLog = msg.warningLog;
         }
@@ -337,6 +355,12 @@ export class RuntimeHost {
           this.enterIdleState(true);
         } else if (msg.snapshot.actualRunState === ActualRunState.WAITING_KBD) {
           this.enterWaitingKbdIdleState();
+        } else if (
+          (msg.snapshot.actualRunState === ActualRunState.RUNNING ||
+            msg.snapshot.actualRunState === ActualRunState.SLEEPING_THROTTLED) &&
+          (!this.running || this.waitingKbdIdle)
+        ) {
+          this.enterRunningState();
         }
         break;
       }
@@ -369,15 +393,28 @@ export class RuntimeHost {
   /** Loads a ROM safely into the CPU worker and optionally starts execution. */
   async loadRom(instructions: Uint16Array, autoStart: boolean): Promise<void> {
     if (!this.views || !this.cpuWorker) return;
+    const seq = ++this.loadRomSeq;
     this.clearPaste();
 
     if (this.views.isShared) {
       // Ensure CPU worker is parked before mutating shared ROM words.
-      await this.pauseAndWait(200, false);
+      this.clearSettleTimer();
+      this.stopSnapshotTimer();
+      this.minRunningAckEpoch = 0;
+      const pauseEpoch = issueCommand(this.views, CommandType.PAUSE);
+      const stillCurrent = await this.waitForPauseAck(
+        pauseEpoch,
+        DEFAULT_PAUSE_AND_WAIT_TIMEOUT_MS,
+        () => seq !== this.loadRomSeq || !this.views || !this.cpuWorker,
+      );
+      if (!stillCurrent || seq !== this.loadRomSeq) {
+        return;
+      }
       const len = Math.min(instructions.length, 32768);
       this.views.rom.set(instructions.subarray(0, len), 0);
       const epoch = issueCommand(this.views, CommandType.LOAD_ROM, len, autoStart ? 1 : 0);
       if (autoStart) {
+        this.minRunningAckEpoch = epoch;
         this.enterRunningState();
       } else {
         this.settleAfterCommand(epoch, true);
@@ -385,66 +422,68 @@ export class RuntimeHost {
       return;
     }
 
+    const cmdSeq = this.nextFallbackCommandSeq();
     if (autoStart) {
       this.enterRunningState();
     } else {
       this.enterIdleState(true);
     }
     const copy = new Uint16Array(instructions);
-    const msg: CpuWorkerInbound = { type: 'LOAD_ROM', instructions: copy, autoStart };
+    const msg: CpuWorkerInbound = {
+      type: 'LOAD_ROM',
+      instructions: copy,
+      autoStart,
+      commandSeq: cmdSeq,
+    };
     this.cpuWorker.postMessage(msg, { transfer: [copy.buffer] });
   }
 
   /** Pauses execution and resolves once the CPU worker acknowledges the pause (SAB mode). */
-  async pauseAndWait(timeoutMs = 200, emitFinalSnapshot = true): Promise<void> {
+  async pauseAndWait(
+    timeoutMs = DEFAULT_PAUSE_AND_WAIT_TIMEOUT_MS,
+    emitFinalSnapshot = true,
+  ): Promise<void> {
     if (!this.views || !this.cpuWorker) return;
     this.clearSettleTimer();
+    this.stopSnapshotTimer();
+    this.minRunningAckEpoch = 0;
     if (!this.views.isShared) {
       this.enterIdleState(true);
-      const msg: CpuWorkerInbound = { type: 'COMMAND', commandType: CommandType.PAUSE };
-      this.cpuWorker.postMessage(msg);
+      this.sendFallbackCommand(CommandType.PAUSE);
       return;
     }
 
     const epoch = issueCommand(this.views, CommandType.PAUSE);
-    const deadline = performance.now() + timeoutMs;
-    while (performance.now() < deadline) {
-      const ack = loadInt32(this.views.status, StatusIndex.ACK_EPOCH, true);
-      const state = loadInt32(this.views.status, StatusIndex.ACTUAL_RUN_STATE, true);
-      if (
-        ack >= epoch &&
-        state !== ActualRunState.RUNNING &&
-        state !== ActualRunState.WAITING_KBD
-      ) {
-        this.enterIdleState(true);
-        if (emitFinalSnapshot) {
-          this.emitSnapshot(readSnapshot(this.views));
-        }
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 1));
-    }
+    const alive = await this.waitForPauseAck(epoch, timeoutMs);
     this.enterIdleState(true);
-    if (emitFinalSnapshot) {
+    if (emitFinalSnapshot && alive) {
       this.emitSnapshot(readSnapshot(this.views));
     }
   }
 
   /** Starts/resumes CPU execution. */
   start(): void {
-    this.enterRunningState();
-    this.sendCommand(CommandType.RESUME);
+    if (!this.views || !this.cpuWorker) return;
+    if (this.views.isShared) {
+      const epoch = issueCommand(this.views, CommandType.RESUME);
+      this.minRunningAckEpoch = epoch;
+      this.enterRunningState();
+    } else {
+      this.enterRunningState();
+      this.sendFallbackCommand(CommandType.RESUME);
+    }
   }
 
   /** Pauses CPU execution. */
   pause(): void {
     if (!this.views || !this.cpuWorker) return;
+    this.minRunningAckEpoch = 0;
     if (this.views.isShared) {
       const epoch = issueCommand(this.views, CommandType.PAUSE);
       this.settleAfterCommand(epoch, true);
     } else {
       this.enterIdleState(true);
-      this.sendCommand(CommandType.PAUSE);
+      this.sendFallbackCommand(CommandType.PAUSE);
     }
   }
 
@@ -457,7 +496,7 @@ export class RuntimeHost {
         this.settleAfterCommand(epoch, false);
       }
     } else {
-      this.sendCommand(CommandType.STEP);
+      this.sendFallbackCommand(CommandType.STEP);
     }
   }
 
@@ -480,25 +519,24 @@ export class RuntimeHost {
     autoStart = false,
   ): void {
     if (!this.views || !this.cpuWorker) return;
-    if (this.running && this.waitingKbdIdle) {
-      this.leaveWaitingKbdIdleState();
-    }
+    const willRun = autoStart || this.running;
     const resetMode: ResetRamModeValue =
       typeof mode === 'boolean' ? (mode ? ResetRamMode.CLEAR : ResetRamMode.KEEP) : mode;
     const arg1 = randomSeed !== undefined ? randomSeed | 0 : 0;
     const arg2 = autoStart ? 1 : 0;
     if (this.views.isShared) {
       const epoch = issueCommand(this.views, CommandType.RESET, resetMode, arg1, arg2);
-      if (autoStart) {
+      if (willRun) {
+        this.minRunningAckEpoch = epoch;
         this.enterRunningState();
-      } else if (!this.running) {
+      } else {
         this.settleAfterCommand(epoch, false);
       }
     } else {
-      if (autoStart) {
+      this.sendFallbackCommand(CommandType.RESET, resetMode, arg1, arg2);
+      if (willRun) {
         this.enterRunningState();
       }
-      this.sendCommand(CommandType.RESET, resetMode, arg1, arg2);
     }
     this.emitPasteStatusIfChanged();
   }
@@ -625,7 +663,12 @@ export class RuntimeHost {
 
   /** Requests a one-shot deep host CPU clock calibration burst (runs only while running at Max). */
   calibrateHostClock(): void {
-    this.sendCommand(CommandType.CALIBRATE_HOST_CLOCK);
+    if (!this.views || !this.cpuWorker) return;
+    if (this.views.isShared) {
+      issueCommand(this.views, CommandType.CALIBRATE_HOST_CLOCK);
+    } else {
+      this.sendFallbackCommand(CommandType.CALIBRATE_HOST_CLOCK, 0, 0, 0, false);
+    }
   }
 
   private setTelemetryFlag(flag: number, enabled: boolean): void {
@@ -915,6 +958,8 @@ export class RuntimeHost {
 
   /** Terminates worker threads and clears intervals. */
   dispose(): void {
+    this.loadRomSeq++;
+    this.minRunningAckEpoch = 0;
     this.clearSettleTimer();
     this.stopSnapshotTimer();
     this.mainThreadDisplayActive = false;
@@ -977,6 +1022,13 @@ export class RuntimeHost {
     const intervalMs = this.highFrequencySnapshots ? 33 : 100;
     this.snapshotTimerId = setInterval(() => {
       if (!this.views) return;
+      if (this.minRunningAckEpoch > 0) {
+        const ack = loadInt32(this.views.status, StatusIndex.ACK_EPOCH, true);
+        if (ack < this.minRunningAckEpoch) {
+          return;
+        }
+        this.minRunningAckEpoch = 0;
+      }
       const snap = readSnapshot(this.views);
       this.emitSnapshot(snap);
       if (snap.actualRunState === ActualRunState.WAITING_KBD) {
@@ -1004,6 +1056,7 @@ export class RuntimeHost {
 
   private enterIdleState(flushFrame = false): void {
     this.clearSettleTimer();
+    this.minRunningAckEpoch = 0;
     this.running = false;
     this.waitingKbdIdle = false;
     this.stopSnapshotTimer();
@@ -1082,16 +1135,13 @@ export class RuntimeHost {
       return;
     }
     this.clearSettleTimer();
-    const deadline = performance.now() + 200;
+    const deadline = performance.now() + DEFAULT_SETTLE_TIMEOUT_MS;
     const poll = (): void => {
       this.settleTimerId = null;
       if (!this.views?.isShared) return;
       const ack = loadInt32(this.views.status, StatusIndex.ACK_EPOCH, true);
       const state = loadInt32(this.views.status, StatusIndex.ACTUAL_RUN_STATE, true);
-      const settled =
-        ack >= expectedEpoch &&
-        (!stopIfPaused ||
-          (state !== ActualRunState.RUNNING && state !== ActualRunState.WAITING_KBD));
+      const settled = ack >= expectedEpoch && (!stopIfPaused || !isWorkerActiveRunState(state));
       if (settled || performance.now() >= deadline) {
         if (stopIfPaused) {
           this.enterIdleState(true);
@@ -1106,13 +1156,47 @@ export class RuntimeHost {
     this.settleTimerId = setTimeout(poll, 1);
   }
 
-  private sendCommand(commandType: number, arg0 = 0, arg1 = 0, arg2 = 0): void {
-    if (!this.views || !this.cpuWorker) return;
-    if (this.views.isShared) {
-      issueCommand(this.views, commandType as typeof CommandType.PAUSE, arg0, arg1, arg2);
-    } else {
-      const msg: CpuWorkerInbound = { type: 'COMMAND', commandType, arg0, arg1, arg2 };
+  private nextFallbackCommandSeq(): number {
+    this.fallbackCommandSeq++;
+    this.minFallbackCommandSeq = this.fallbackCommandSeq;
+    return this.fallbackCommandSeq;
+  }
+
+  private sendFallbackCommand(
+    commandType: number,
+    arg0 = 0,
+    arg1 = 0,
+    arg2 = 0,
+    advanceSeq = true,
+  ): void {
+    if (!this.cpuWorker) return;
+    if (advanceSeq) {
+      const commandSeq = this.nextFallbackCommandSeq();
+      const msg: CpuWorkerInbound = { type: 'COMMAND', commandType, arg0, arg1, arg2, commandSeq };
       this.cpuWorker.postMessage(msg);
+      return;
     }
+    const msg: CpuWorkerInbound = { type: 'COMMAND', commandType, arg0, arg1, arg2 };
+    this.cpuWorker.postMessage(msg);
+  }
+
+  private async waitForPauseAck(
+    epoch: number,
+    timeoutMs: number,
+    shouldAbort?: () => boolean,
+  ): Promise<boolean> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (shouldAbort?.() || !this.views) {
+        return false;
+      }
+      const ack = loadInt32(this.views.status, StatusIndex.ACK_EPOCH, true);
+      const state = loadInt32(this.views.status, StatusIndex.ACTUAL_RUN_STATE, true);
+      if (ack >= epoch && !isWorkerActiveRunState(state)) {
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    return !(shouldAbort?.() ?? false);
   }
 }
